@@ -276,12 +276,20 @@ Validators: `manifest_contract`, `k8s_manifest`, `iam_contract`.
 - an application that serves a health endpoint from containers that declare no probe
 - an IRSA role that the annotated ServiceAccount cannot assume; an IRSA annotation that is not a
   role ARN; a trust policy that names a ServiceAccount that does not exist; an annotation naming a
-  role the project does not define
+  role the project does not define. A role's trust is read where it is written: inline in
+  `assume_role_policy`, or in the `data "aws_iam_policy_document"` it names in the role's own
+  directory, including one indexed by a `for_each` key or a `count` index, whose `each.key` in a
+  `:sub` condition is that key. An `Allow` statement lets the account in when every condition of it on
+  the `:sub` holds (`StringEquals`, `StringEqualsIgnoreCase`, `StringLike`) and no `Deny` covers it
 - an attached AWS managed policy that does not exist, which `terraform plan` cannot see because it
   does not resolve managed-policy ARNs — the plan is clean and `apply` fails
 
 **Reports without blocking:** a manifest that pulls in a whole ConfigMap or Secret with `envFrom`,
-whose keys cannot be checked; a managed-policy name this check does not recognise and cannot show is
+whose keys cannot be checked; a role annotated onto a ServiceAccount whose trust this check does not
+follow (a module output, a variable, a `jsonencode` of a local, a policy document in another
+directory) or read (a `:sub` under another operator; a statement, effect or condition not written out; a document
+pulled in, a statement of which shares a `sid` with another's, since one of them replaces the other),
+named by role as not read, which blocks in factory mode; a managed-policy name this check does not recognise and cannot show is
 a near miss for a real one; a YAML file none of the three read — a Helm or Go template, or one that
 does not parse — named by file. A file is a template when an unquoted `{{ … }}` stands where YAML
 expects a key, a value or a list item, which is decided from the parsed document: `{{` in a comment,
@@ -311,6 +319,10 @@ fetched from a secret manager is still a password.
 
 **Covers:** application code, Kubernetes manifests and Dockerfiles.
 
+**Left out:** what git does not track under `.external_modules/`, the modules Checkov downloads. Where git
+cannot say, the directory is left out by name, and an advisory names it (`identity-skipped-by-name`,
+not-checked, so it blocks in factory mode).
+
 **Why it exists:** a secret scanner asks whether a credential-shaped string is present. This asks
 whether the workload has an identity to authenticate with, so a file with no credential in it can
 still fail — and a connection string a secret scanner rightly ignores as a placeholder is a finding
@@ -334,6 +346,58 @@ phrasings that switch each one on.
 **Reports without blocking:** a retention period the task states and nothing in the project
 describes, or an expiry whose horizon cannot be read; a backup window offered as record retention;
 an immutability answer that cannot be determined when the task does not demand it.
+
+A DynamoDB TTL is judged as an S3 lifecycle rule is, on the horizon the application writes. The
+`ttl` block names the attribute; the check reads every place the application's source (not its
+tests) writes that attribute as a key, and parses the whole expression after it. It gives a horizon
+only when all of it is a form this reads:
+
+- the current time: `time.time()` or `datetime.now(...)` in Python, `Date.now()` or `new Date()` in
+  JavaScript, `DateTimeOffset.UtcNow` or `DateTime.UtcNow` in C#, `time.Now()` in Go, `Instant.now()`
+  and the like in Java;
+- offsets added or subtracted: a number of seconds (milliseconds beside `Date.now()`),
+  `timedelta(days=N)`, `TimeSpan.FromDays(N)`, `Duration.ofDays(N)`, `N * time.Hour`, `.AddDays(N)`,
+  `.Add(d)`, `.AddDate(y, m, d)`, `.plus(N, ChronoUnit.DAYS)`, `.plusDays(N)` and the same subtracted. A month is
+  the fewest days it can be, or 30 where the task states its period in months;
+- arithmetic on numbers and on constants every statement-level assignment of which, in the same
+  file, gives the same number, and which is given no other value there (`days -= 89`, a parameter, a loop, an import);
+- wrappers that keep the value: `int(…)`, `str(…)`, `Math.floor(…)`, `.ToString()`, `.timestamp()`,
+  `.ToUnixTimeSeconds()`, `.Unix()`, `.getEpochSecond()`, `new AttributeValue { N = … }`,
+  `AttributeValue.fromN(…)` and the like.
+
+Anything else in it (a conditional, a call this does not know, `min(…)`, a name that does not
+resolve, `- grace`) leaves it not established. A variable is read when every assignment of it
+in the file is the same expression; a second value, one like `exp -= …`, a parameter or a loop variable
+of that name, or one unpacked from several, leaves it not established too.
+
+A write is read where its key is the attribute's name written out, or a name the application
+source gives it (`TTL_ATTR = "expires_at"`, or under another by `import { TTL_KEY as k }` or
+`const { TTL_KEY: k } = require(…)`; one as common as `name` counts in its own file, its Go package and
+where it is imported, an alias in its own file and where it or that file is imported, and an argument's or
+a parameter's default in its own file), then `TTL_ATTR: …`, `keys.TTL_ATTR: …`,
+`[TTL_ATTR] = …` or `.put(TTL_ATTR, …)`, and a property of that name (`order.expires_at = …`), a shorthand
+property (`{ id, expires_at }`), a parameter's default that is a time and a field's default
+(`expires_at: int = Field(default_factory=…)`) are writes. One changed in place
+(`item["expires_at"] -= …`) leaves the horizon not established. A declaration is not a write: a type
+(`expires_at: number | null`), a default of `None`, or a column or field call that sets no value
+(`Column(Integer)`). Nor is writing `None` or `null`, which deletes nothing. What a string holds is not code, so a docstring or a template that shows a write is not one.
+
+The name in quotes, or a constant holding it, used in any other way leaves the horizon not established,
+since a write through it may not be among those read: handed to a call (`setattr(o, "expires_at", v)`,
+`Map.of("expires_at", v)`), or in an update expression (`SET expires_at = :e`, or `SET #e = :e` with
+`ExpressionAttributeNames={"#e": "expires_at"}`). Reading it is not such a use: `row["expires_at"]`,
+`row.get("expires_at")`, a local given one (`expires_at = int(row["expires_at"])`, or
+`const { expires_at } = row` with no default, not from a module), a filter, a list of names. So does a mention in a language whose expressions
+this does not read (Kotlin, Rust, Scala, Ruby, PHP and others), a source file that could not be read, or
+one over 8 MB that mentions it. A shell script is not read: a table's TTL is configured there by the same
+name, and an item written with the AWS CLI is not seen. A key built any other way, or a field a mapper gives the attribute's name
+(a Go `dynamodbav` tag, C# `DynamoDBProperty`, Java `DynamoDbAttribute`, a pydantic `alias`, a pynamodb
+`attr_name`), is not read: a pass means every write of those kinds was read, not every writer there is.
+The shortest write counts, and at or beyond the period records are kept for it and
+then deleted; a shorter one blocks. A write is matched by the attribute's name, not by its table: where
+another table's TTL has the same attribute, a shorter write is reported as not established, and blocks
+until each has a name of its own. So does a TTL with no horizon to read, saying what would
+make it readable.
 
 A test suite that cannot be started on this machine — no toolchain, dependencies not installed,
 killed at the time limit — is neither: the run exits 3. So is a run that exits 0 and names no test:
@@ -362,7 +426,14 @@ and has not installed (`jest` in `package.json`, PHPUnit in `composer.json`) blo
 the tests as delivered. Tests with nothing that says how to run them — Java with no `pom.xml` or
 `build.gradle`, a `composer.json` or `package.json` that declares no runner, Rust with no
 `Cargo.toml`, Go with no `go.mod` — are exit 3 too: the fix is in the project, but no test ran, and a
-suite that did not run does not pass. In a Rails or
+suite that did not run does not pass. pytest reports each test on its own, so a package missing from
+this machine's Python is judged per test: a failure or collection error that is `ModuleNotFoundError`
+or `ImportError` ("No module named …") for a package the project declares in a `requirements*.txt`,
+`pyproject.toml`, `Pipfile` or `setup.cfg`, by its name or a known import name (`yaml` for PyYAML,
+`cv2` for OpenCV), and that is not a module of the project's own, could not run here. When every
+failure pytest printed is one, the run is exit 3, naming the install step; when any other test
+failed, that failure blocks and the rest is reported beside it. A missing module the project does not
+declare blocks, and the finding says it was not matched to a declared package. In a Rails or
 Laravel app with front-end tooling, the Ruby or PHP suite runs; it is not hidden behind the
 `package.json`.
 
@@ -472,6 +543,95 @@ dependencies only in a PDM or uv development group, and a `Gemfile` whose declar
 **Reports without blocking:** CVEs in an unlocked `requirements.txt`, `go.mod` or `pom.xml`, which
 the scanner resolves to minimum-satisfying versions no real install produces.
 
+**Left out:** what git does not track under `.external_modules/` and `.terraform/`, where Checkov and
+Terraform download modules. Where git cannot say, the directories are left out by name, and an advisory
+names them (`deps-skipped-by-name`, not-checked, so it blocks in factory mode).
+
+osv-scanner matches only what a `requirements*.txt` pins (`==` or `===`). A requirement written as a
+range is checked at the lowest version its range allows, as a `package.json` with no lockfile is:
+`flask>=0.1` and `flask~=0.1` as 0.1, `flask==0.1.*` as 0.1, `flask>0.1` as 0.1.1. A pin in a
+constraints file the requirements file names with `-c` is the version checked, in every file the same
+install reads; a file read both with the constraint and without it is checked at both. A pin is left to
+osv-scanner where it reads the file, and checked at its pin where it does not: a file without
+`requirements` in its own name (`requirements/dev.txt`), one that is a link, and `jinja2 (==2.4.1)`.
+A requirement with no lowest version is named as not checked: one with no version (`jinja2`), one with
+no lower bound (`flask<2`), and a URL, a VCS reference, or a path that is not a directory of the project,
+printed without a URL's user, password, token or query. One whose version is not one this reads is named
+alone. A directory of the project (`-e .`, `./lib`) is its own code, and is neither. Every
+`requirements*.txt` in the tree is read, and every `.txt` in a directory named `requirements` that holds a
+requirement; either is a dependency manifest on its own. A link to one is included, and so is every file one names with `-r`, where
+that is a `.txt`, `.in` or `.pip` file inside the project, and so is what it leads to if it is a link; a line
+this does not read is named by its number, and the rest of its file is judged. Direct requirements only: what
+osv-scanner resolves for them is not reported.
+The CVEs found are reported without blocking, as above: pip installs the highest version a range
+allows, which may be past the fix. In factory mode the requirements named as not checked, and a
+requirements file or a line of one not read, are not-checked, and block.
+
+A `requirements*.txt` that does not pin every requirement is a manifest with no lockfile, and
+blocks: pip installs the highest version a range allows, so it installs different code from one
+week to the next, as a `package.json` with no lockfile does. Pinned means `==` or `===`, or a pin in
+a constraints file that every install reading it names with `-c`; a VCS reference to a branch, or to no
+ref, is not pinned, editable or not, and a path or an archive URL is not a range. A `poetry.lock`, `uv.lock`, `pdm.lock`,
+`Pipfile.lock` or `pylock.toml` in its directory covers it when it holds every name the file does not pin, and,
+but for a `pylock.toml`, when its tool's manifest is there too (`pyproject.toml`, or `Pipfile` for a
+`Pipfile.lock`), since nothing installs from it without one. Which of the two an install takes, in a
+Dockerfile or a CI step, is not read: `pip install -r` does not read a lockfile, so one covers only a project
+that installs from it. The names no one lockfile there holds are named. One that cannot be read holds none. A file with a line that was not read is judged by the rest, unless
+it is prose: one with nothing in it that only a requirement can be, and more than one line that is not one, or mostly
+such lines. A line pip may read, one with an option, a variable or a path, is not such a line. Nothing of that is judged, and it is named as not read. The finding names the requirements that
+are not pinned, and says how to clear it: pin them (`pip freeze`), or generate a lock (`pip-compile`,
+`uv pip compile`). A [snapshot](configuration.md#known-findings) can hold it; held, it is an advisory
+on every run.
+
+**.NET.** A `.csproj`, `.fsproj` or `.vbproj`, a `packages.config`, a `Directory.Packages.props` and
+a lockfile (`packages.lock.json`, `packages.<project>.lock.json`) are dependency manifests. Each
+reference is checked at the version NuGet restores for it, which is the lowest its version allows
+(`12.0.3`, `[12.0.3, )` and `[12.0.3]` are 12.0.3; `[1.0, 2.0)` is 1.0), so a reference written as a
+fixed version restores the same package every time, and a high or critical CVE in it blocks.
+
+What a project restores is also set by the nearest `Directory.Build.props`, `Directory.Build.targets`
+and `Directory.Packages.props`, its `.user` file, and any file these import, under any name and in any
+directory of the project. MSBuild is not run or followed in its order. A version, a central version or a
+`$(Property)` that more than one of those places sets is checked at every value found, and so is one a
+condition chooses. A property that may have no value where it is read (set only under a condition, only in
+a file nothing imports, or later) is empty there as well: an override that may be empty is checked at the
+central version too. There are two exceptions: a property's default (`Condition="'$(V)' == ''"`) is left
+out where an item reads the property itself and an unconditional value is set, and of two `Include`s of a
+name in a file the first is taken, as NuGet takes it. An import whose path is a function is every file in
+the project that it names, and a property whose value is an MSBuild file in the project is an import, since
+the SDK imports by several. A reference in a file projects share, and a `GlobalPackageReference`, is that
+file's. What a target sets or changes is read; what it runs (`Exec`, a task of the project's own) is not,
+by design: that is the build's own code.
+
+Blocks, named, rather than passing unchecked:
+
+- A floating version (`*`, `13.*`) or a range with no lower bound (`[,3.8)`), with no lockfile that holds it. It
+  restores the newest version on the day, which is not what was checked.
+- A name or a version that does not come to plain text: a property nothing sets or a target's task does,
+  an item list (`@(Deps)`), a property function.
+- A reference that a target's task adds (`<Output ItemName="PackageReference">`).
+- A manifest that does not parse or has a DOCTYPE, one that is a link out of the project, an import of a
+  file outside it or by a function that names no file in it, and Paket's files. An import under a condition
+  by a path function (`NormalizePath`, `Combine`), whose last part is written out and is the name of no file
+  in the project, is an optional file that is not there.
+- A `Directory.Build.rsp` or `MSBuild.rsp` at or above a project that takes another file (`@`), or sets a
+  property (`-p:`) that a file in the project's reach reads, or that a restore goes by: a version, a path to
+  what is imported, central management, the lockfile, the frameworks. What it sets is over what every file does.
+
+A lockfile is scanned as it is, transitive packages included. It covers a project's references only where
+its frameworks, its runtime identifiers and its direct entries are exactly the project's, each as the
+project asks for it, beside those the SDK itself adds (`FSharp.Core`, `NETStandard.Library`, a trimmed
+project's), and it has an entry for each project this one references, through others too, with the packages
+that project has: where anything differs NuGet drops the whole lockfile and restores anew, so each reference is
+checked on its own. A lockfile with the entries of an SDK from elsewhere is not exactly the project's. A
+version written as one version (`12.0.3`, `[12.0.3]`) that the lockfile resolved to another is checked as
+written too. A version that nothing in the project sets (one of the SDK's own properties) is taken from the
+lockfile. Without one a project's transitive
+packages, or those of a file projects share, are not checked, and an advisory names it (not-checked, so
+it blocks in factory mode). Commit one with `RestorePackagesWithLockFile`. `bin/`, `obj/`, `dist/`,
+`venv/`, `.nuget/` and `.vs/` are read unless git ignores them. A [snapshot](configuration.md#known-findings) can hold each
+finding.
+
 **In factory mode, also blocks on** a dependency the change adds that the pipeline did not approve,
 for npm, Python and Go: a name the base did not declare, a source other than the registry, a package
 new to the lockfile that runs code when installed, and a range that takes any version with no
@@ -493,8 +653,10 @@ registry the project's files name. Each is approved by name and ecosystem in the
 pipeline's allowlist, and a manifest or lockfile the rule cannot read is exit 3
 ([factory mode](factory-mode.md#dependencies)).
 
-**Covers:** npm, PyPI, Go, Maven, Cargo, RubyGems, Packagist and the rest of
-[OSV](https://osv.dev).
+**Covers:** npm, PyPI, Go, Maven, Gradle, Cargo, RubyGems, Packagist and NuGet. The scan runs when
+the project has a manifest of one of them, and osv-scanner then reads every format it knows in the
+tree; a project with only another ecosystem's manifests (a Swift package, an sbt build) is "not
+applicable" for dependencies.
 
 ### Secrets
 
@@ -533,6 +695,12 @@ Control: terraform-guard (`terraform`, `checkov`).
 
 **Blocks on:** Terraform plan and policy violations on AWS — a security group or EKS API open to
 `0.0.0.0/0`, for instance. A plan that cannot authenticate is reported as unscanned, never clean.
+A variable with no value is given a placeholder so that a scan-only plan can run, and a rule that
+reads an attribute set from one judged the placeholder: each such attribute is named as not checked,
+with its variable and rule (not-checked, so it blocks in factory mode), and the deployer's value is
+to be supplied and judged by running the gate again. A plan terraform-guard cannot say that of is
+reported the same, for every attribute set from a placeholder. An answer of terraform-guard's that is not the
+report of a scan is a check that could not run (exit 3).
 
 **Reports without blocking:** checkov's findings on Terraform for any cloud, CloudFormation, ARM and
 Bicep. Without checkov a Terraform run says so in one line of information; a checkov that is
@@ -587,6 +755,12 @@ Validator: `build_check`.
 **Blocks on:** syntax errors, undefined names, a Go build that fails.
 
 **Covers:** Python, JavaScript, Go.
+
+**Left out:** modules a tool downloaded into the project: a file under `.external_modules/` that git
+does not track, and, for the undefined-names pass, under `.terraform/`. A file git tracks there is
+the project's own and is read, in a submodule too. Outside a git repository both directories are left out. In a
+repository git will not answer for, neither is. An advisory says how many files were left out and
+where (`build-check-downloads` in factory mode, information).
 
 ### CodeQL (opt-in)
 
