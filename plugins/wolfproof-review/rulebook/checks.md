@@ -541,7 +541,23 @@ run. Declaring indirectly counts: a `pyproject.toml` with `dynamic = ["dependenc
 dependencies only in a PDM or uv development group, and a `Gemfile` whose declaration is `gemspec`.
 
 **Reports without blocking:** CVEs in an unlocked `requirements.txt`, `go.mod` or `pom.xml`, which
-the scanner resolves to minimum-satisfying versions no real install produces.
+the scanner resolves to minimum-satisfying versions no real install produces. A CVE in a package a
+requirements file pins with `==` or `===` (extras and a marker included, a `.*` or a `${...}` not) is
+at the version pip installs, and blocks without a lockfile; what the pinned packages require does not.
+So does a CVE in a module a `go.mod` of `go 1.17` or later requires, indirect ones and a `replace`'s
+version included: from 1.17 go.mod lists the whole build list at the versions that build. Each go.mod
+counts for its own requires, on its own `go` line; below 1.17, or for the standard library, it does not.
+A go.mod under `testdata/`, which the go command ignores, is not read, and a module a `replace` takes
+out of the build is not counted at the version it replaced.
+
+**No severity score:** an advisory with none is judged where a high one is: it blocks where a high CVE
+would, is an advisory where one would be, and a [snapshot](configuration.md#known-findings) can hold it.
+The Go vulnerability database scores none of its own, so in Go most advisories have no score. It is
+never called high: each is marked `(no severity score)` where it is listed, and a count counts the two
+kinds apart: `17 finding(s) with no severity score (treated as blocking)` when none has a score, and
+`2 finding(s) (1 at or above high severity, 1 with no severity score; treated as blocking)` when some
+have; an advisory's count is the same without "treated as blocking". This needs dep-audit v1.2.0 or
+later; an earlier one leaves them out.
 
 **Left out:** what git does not track under `.external_modules/` and `.terraform/`, where Checkov and
 Terraform download modules. Where git cannot say, the directories are left out by name, and an advisory
@@ -755,6 +771,17 @@ Validator: `build_check`.
 **Blocks on:** syntax errors, undefined names, a Go build that fails.
 
 **Covers:** Python, JavaScript, Go.
+
+Go is built in the official `golang` image for the `go` line of the root `go.mod` (and `go.work`):
+the newest Go release line when the line asks for that or an older one, and exactly the version it
+names when it asks for a newer one. A `go` line that is not a release number, or names a Go with no
+image, is a check that could not run. The project is mounted read-only and built in a copy, so
+`go mod tidy` and `go build` write nothing into it. A copy that cannot be made whole, such as one with a
+file or directory the container cannot read, or a file that changes while it is copied, is a check that
+could not run: nothing is built ([troubleshooting](troubleshooting.md)). With a `go.work` at the root,
+each module it uses is built, as `go list -m` lists them, with no `-mod` flag and no `go mod tidy`;
+without one, the root module's `./...` is, after `go mod tidy`. The build writes no binary
+(`-o /dev/null`).
 
 **Left out:** modules a tool downloaded into the project: a file under `.external_modules/` that git
 does not track, and, for the undefined-names pass, under `.terraform/`. A file git tracks there is
