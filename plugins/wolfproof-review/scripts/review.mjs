@@ -305,27 +305,32 @@ function defaultBase(cwd) {
   return null;
 }
 
-// The wolfproof release this plugin pins: the tag its rulebook copy comes from, which the pin step moves.
+// The wolfproof release this plugin pins: the tag its rulebook copy comes from and the commit that tag
+// pointed to, which the pin step moves together.
 function pinnedWolfproof() {
   const src = readJson(path.join(PLUGIN, "rulebook", "SOURCE.json")) || {};
-  if (!/^v\d+\.\d+\.\d+$/.test(src.tag || "") || !/^[\w.-]+\/[\w.-]+$/.test(src.repository || "")) {
-    throw new Error("rulebook/SOURCE.json does not name a wolfproof repository and release tag");
+  if (!/^v\d+\.\d+\.\d+$/.test(src.tag || "") || !/^[0-9a-f]{40}$/.test(src.commit || "") || !/^[\w.-]+\/[\w.-]+$/.test(src.repository || "")) {
+    throw new Error("rulebook/SOURCE.json does not name a wolfproof repository, release tag and commit");
   }
-  return { tag: src.tag, url: `https://github.com/${src.repository}` };
+  return { tag: src.tag, commit: src.commit, url: `https://github.com/${src.repository}` };
 }
 
 function setup() {
-  const { tag, url } = pinnedWolfproof();
+  const { tag, commit, url } = pinnedWolfproof();
   const root = setupRoot(os.homedir());
   if (!installedTags(root).includes(tag)) console.log(`Installing wolfproof ${tag} from ${url} into ${path.join(root, tag)} ...`);
   let done;
   try {
-    done = installWolfproof({ root, tag, url });
+    done = installWolfproof({ root, tag, commit, url });
   } catch (err) {
     console.error(`wolfproof-review: setup failed: ${err.message}`);
     process.exit(1);
   }
-  console.log(done.fresh ? `Installed wolfproof ${tag} (${done.commit.slice(0, 7)}).` : `wolfproof ${tag} is already installed (${done.commit.slice(0, 7)}).`);
+  console.log(done.fresh ? `Installed wolfproof ${tag} at ${done.dir}.` : `wolfproof ${tag} is already installed at ${done.dir}.`);
+  // What runs when a review runs the gate: the commit checked against the plugin's pin, and the guard
+  // packages at the commits wolfproof's package-lock names. No install script ran.
+  console.log(`  ${"wolfproof".padEnd(30)} ${tag.slice(1)}  commit ${done.commit} (the commit this plugin pins)`);
+  for (const p of done.packages) console.log(`  ${p.name.padEnd(30)} ${p.version}  commit ${p.commit || "(not a git dependency)"}`);
   // wolfproof's own report: its controls, and every scanner it may call, found or not.
   const r = spawnSync(process.execPath, [path.join(done.dir, "bin", "validate.mjs"), "--version"], { cwd: done.dir, encoding: "utf8" });
   if (r.status !== 0) {

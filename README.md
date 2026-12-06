@@ -141,8 +141,10 @@ comments in the chat instead of posting them.
   /wolfproof-review --setup
   ```
 
-  That installs wolfproof at the release this plugin pins, under `~/.wolfproof-review/wolfproof/`,
-  and lists the scanners missing from your `PATH` (`gitleaks` and `osv-scanner` for every project,
+  That installs wolfproof at the release this plugin pins, under `~/.wolfproof-review/wolfproof/`.
+  It installs the commit the plugin was released with, and refuses if the tag has since moved. It
+  runs no install scripts, and prints the commits of wolfproof and its four guard packages. Then it
+  lists the scanners missing from your `PATH` (`gitleaks` and `osv-scanner` for every project,
   `semgrep` and others by language: see wolfproof's
   [Requirements](https://github.com/tjwitko/wolfproof#requirements)). A check whose scanner is
   missing is reported as could-not-run. After a plugin update that moves the pin, run it again; until

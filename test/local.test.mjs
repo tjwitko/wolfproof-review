@@ -9,7 +9,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { wolfproofCommand, pickSetupCopy, setupRoot } from "../plugins/wolfproof-review/scripts/lib.mjs";
-import { installWolfproof, installedTags, missingTools, DONE } from "../plugins/wolfproof-review/scripts/setup.mjs";
+import { installWolfproof, installedTags, missingTools, guardPackages, DONE } from "../plugins/wolfproof-review/scripts/setup.mjs";
 
 const REVIEW = fileURLToPath(new URL("../plugins/wolfproof-review/scripts/review.mjs", import.meta.url));
 
@@ -220,21 +220,22 @@ console.log(JSON.stringify({ project: process.cwd(), exitCode: 1, blocking: 1, i
   git("add", "-A");
   git("commit", "-qm", "release");
   git("tag", tag);
-  return `file://${repo}`;
+  const commit = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).stdout.trim();
+  return { url: `file://${repo}`, commit };
 }
 
 test("setup installs the release once, in its own folder, and a review then runs it", () => {
   const s = setup();
   try {
     const root = setupRoot(s.home);
-    const url = fakeWolfproofRepo(s.dir, PINNED);
-    const first = installWolfproof({ root, tag: PINNED, url });
+    const { url, commit } = fakeWolfproofRepo(s.dir, PINNED);
+    const first = installWolfproof({ root, tag: PINNED, commit, url });
     assert.equal(first.fresh, true);
     assert.equal(first.dir, path.join(root, PINNED));
-    assert.match(first.commit, /^[0-9a-f]{40}$/);
+    assert.equal(first.commit, commit);
     assert.deepEqual(installedTags(root), [PINNED]);
     assert.deepEqual(readdirSync(root), [PINNED], "no partial folder left beside it");
-    assert.equal(installWolfproof({ root, tag: PINNED, url }).fresh, false, "a second setup changes nothing");
+    assert.equal(installWolfproof({ root, tag: PINNED, commit, url }).fresh, false, "a second setup changes nothing");
 
     // No node_modules/wolfproof and no WOLFPROOF_BIN: the review runs the copy setup installed.
     const { out, sorted } = s.review(undefined);
@@ -251,7 +252,7 @@ test("a review with only an earlier setup runs it and says to set up the pinned 
   const s = setup();
   try {
     const root = setupRoot(s.home);
-    installWolfproof({ root, tag: "v0.0.1", url: fakeWolfproofRepo(s.dir, "v0.0.1") });
+    installWolfproof({ root, tag: "v0.0.1", ...fakeWolfproofRepo(s.dir, "v0.0.1") });
     const { out, sorted } = s.review(undefined);
     assert.match(out, new RegExp(`^note: wolfproof v0\\.0\\.1 ran, from an earlier /wolfproof-review --setup, but this plugin pins ${PINNED.replace(/\./g, "\\.")}`, "m"));
     assert.ok(sorted.scan.ran);
@@ -264,10 +265,11 @@ test("setup refuses a tag whose package is another version, and leaves nothing a
   const s = setup();
   try {
     const root = setupRoot(s.home);
-    const url = fakeWolfproofRepo(s.dir, "v2.0.0", "1.9.9");
-    assert.throws(() => installWolfproof({ root, tag: "v2.0.0", url }), /the tag v2\.0\.0 at .* is wolfproof 1\.9\.9, not 2\.0\.0/);
+    const { url, commit } = fakeWolfproofRepo(s.dir, "v2.0.0", "1.9.9");
+    assert.throws(() => installWolfproof({ root, tag: "v2.0.0", commit, url }), /the tag v2\.0\.0 at .* is wolfproof 1\.9\.9, not 2\.0\.0/);
     assert.deepEqual(readdirSync(root), [], "the partial clone is removed");
-    assert.throws(() => installWolfproof({ root, tag: "main", url }), /not a release tag: main/);
+    assert.throws(() => installWolfproof({ root, tag: "main", commit, url }), /not a release tag: main/);
+    assert.throws(() => installWolfproof({ root, tag: "v2.0.0", commit: "abc1234", url }), /not a full commit id: abc1234/);
     // A folder without the finished marker is not an install.
     mkdirSync(path.join(root, "v3.0.0", "bin"), { recursive: true });
     assert.deepEqual(installedTags(root), []);
@@ -275,4 +277,35 @@ test("setup refuses a tag whose package is another version, and leaves nothing a
   } finally {
     s.done();
   }
+});
+
+test("setup refuses a tag that no longer points to the commit the plugin pins", () => {
+  const s = setup();
+  try {
+    const root = setupRoot(s.home);
+    const { url, commit } = fakeWolfproofRepo(s.dir, PINNED);
+    // The tag moves to a new commit after the plugin was released with the old one.
+    const repo = new URL(url).pathname;
+    const g = (...a) => assert.equal(spawnSync("git", ["-c", "user.email=t@example.com", "-c", "user.name=t", "-c", "commit.gpgsign=false", ...a], { cwd: repo }).status, 0);
+    writeFileSync(path.join(repo, "bin", "validate.mjs"), "console.log('not the release');\n");
+    g("commit", "-qam", "moved");
+    g("tag", "-f", PINNED);
+    assert.throws(() => installWolfproof({ root, tag: PINNED, commit, url }), new RegExp(`points to [0-9a-f]{40}, not ${commit}, the commit this plugin pins; refusing`));
+    assert.deepEqual(readdirSync(root), [], "nothing installed, nothing partial");
+    assert.ok(s.review(undefined).out.includes("has not been run"), "and a review does not run it");
+  } finally {
+    s.done();
+  }
+});
+
+test("guardPackages reads the guard packages and their commits from wolfproof's package-lock", () => {
+  const lock = JSON.stringify({
+    packages: {
+      "": { name: "wolfproof" },
+      "node_modules/@tjwitko/dep-audit-mcp": { version: "1.2.0", resolved: "git+ssh://git@github.com/tjwitko/dep-audit-mcp.git#c4d908c8140903a69befedef2e76554d6d35a948" },
+      "node_modules/@tjwitko/dev-only": { version: "0.1.0", dev: true, resolved: "x" },
+      "node_modules/yaml": { version: "2.8.1" },
+    },
+  });
+  assert.deepEqual(guardPackages(lock), [{ name: "@tjwitko/dep-audit-mcp", version: "1.2.0", commit: "c4d908c8140903a69befedef2e76554d6d35a948" }]);
 });

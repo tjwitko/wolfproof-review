@@ -8,7 +8,7 @@
 //   - .github/workflows/review.yml: WOLFPROOF_VERSION, the two tjwitko/wolfproof uses: lines,
 //     REVIEW_VERSION and the example's review.yml@ pin;
 //   - plugins/wolfproof-review/rulebook/checks.md, copied from wolfproof's docs/checks.md at the tag,
-//     and SOURCE.json;
+//     and SOURCE.json: the tag, and the commit it points to, which /wolfproof-review --setup installs;
 //   - README.md: the wolfproof install lines and the review.yml@ pin;
 //   - plugins/wolfproof-review/.claude-plugin/plugin.json: the reviewer's version, one patch up.
 // Then it runs the tests, which check that the versions agree.
@@ -78,6 +78,22 @@ export function notAtMain(git) {
   const branch = git("rev-parse", "--abbrev-ref", "HEAD");
   const where = branch === "HEAD" ? "detached" : `on ${branch}`;
   return `HEAD is not origin/main (${where} at ${head.slice(0, 7)}, origin/main is ${main.slice(0, 7)}); pin from main, or from a worktree at origin/main`;
+}
+
+/**
+ * The commit a tag points to, from `git ls-remote <repo> refs/tags/<tag> refs/tags/<tag>^{}`: the
+ * peeled line for an annotated tag, else the tag's own. Null when the tag is not there.
+ */
+export function tagCommit(lsRemote, tag) {
+  const refs = new Map(String(lsRemote).split("\n").filter(Boolean).map((l) => l.split("\t").reverse()));
+  const sha = refs.get(`refs/tags/${tag}^{}`) || refs.get(`refs/tags/${tag}`) || null;
+  return sha && /^[0-9a-f]{40}$/.test(sha) ? sha : null;
+}
+
+/** SOURCE.json's text with the tag and its commit set, keeping its layout. */
+export function sourceEdit(text, tag, commit) {
+  if (!/"commit"\s*:/.test(text)) throw new Error("SOURCE.json has no commit field");
+  return text.replace(/("tag"\s*:\s*")[^"]*(")/, `$1${tag}$2`).replace(/("commit"\s*:\s*")[^"]*(")/, `$1${commit}$2`);
 }
 
 /** The outputs an Action declares, from its action.yml text. */
@@ -164,16 +180,29 @@ async function main(argv) {
   } catch (err) {
     return stop(`wolfproof ${plan.next} is not readable on GitHub (${err.message}); is it tagged and pushed?`);
   }
+  let commitOf;
+  try {
+    commitOf = tagCommit(execFileSync("git", ["ls-remote", "https://github.com/tjwitko/wolfproof", `refs/tags/${plan.next}`, `refs/tags/${plan.next}^{}`], { encoding: "utf8" }), plan.next);
+  } catch (err) {
+    return stop(`could not read wolfproof ${plan.next}'s commit from GitHub (${String(err.message).split("\n")[0]})`);
+  }
+  if (!commitOf) return stop(`wolfproof ${plan.next} is not a tag on GitHub`);
   const missing = ["result", "outcome"].filter((o) => !actionOutputs(action).includes(o));
   if (missing.length) return stop(`wolfproof ${plan.next}'s Action no longer declares the output(s) ${missing.join(", ")} that the scan job reads`);
 
+  let source;
+  try {
+    source = sourceEdit(read("source"), plan.next, commitOf);
+  } catch (err) {
+    return stop(err.message);
+  }
   const write = (k, text) => writeFileSync(path.join(ROOT, FILES[k]), text);
   const rulebookMoved = checks !== read("rulebook");
   write("workflow", plan.out.workflow);
   write("readme", plan.out.readme);
   write("plugin", plan.out.plugin);
   write("rulebook", checks);
-  write("source", read("source").replace(/("tag"\s*:\s*")[^"]*(")/, `$1${plan.next}$2`));
+  write("source", source);
 
   const t = spawnSync(process.execPath, ["--test", "test/*.test.mjs"], { cwd: ROOT, encoding: "utf8" });
   if (t.status !== 0) return stop(`the tests fail after the edit; left uncommitted:\n${(t.stdout + t.stderr).split("\n").filter((l) => /^not ok|✖|Error/.test(l)).slice(0, 10).join("\n")}`);
@@ -181,7 +210,7 @@ async function main(argv) {
   const extra = changed.filter((f) => !Object.values(FILES).includes(f));
   if (extra.length) return stop(`files outside the pin changed: ${extra.join(", ")}`);
 
-  const what = `wolfproof ${plan.prev} -> ${plan.next}, reviewer ${plan.reviewPrev} -> ${plan.reviewNext}, rulebook ${rulebookMoved ? "changed" : "unchanged"}`;
+  const what = `wolfproof ${plan.prev} -> ${plan.next} (${commitOf.slice(0, 7)}), reviewer ${plan.reviewPrev} -> ${plan.reviewNext}, rulebook ${rulebookMoved ? "changed" : "unchanged"}`;
   if (!commit) return console.log(`PINNED wolfproof-review: ${what} (not committed)`), 0;
   const r = spawnSync(
     "git",
