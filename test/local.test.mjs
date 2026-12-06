@@ -2,13 +2,14 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { wolfproofCommand } from "../plugins/wolfproof-review/scripts/lib.mjs";
+import { wolfproofCommand, pickSetupCopy, setupRoot } from "../plugins/wolfproof-review/scripts/lib.mjs";
+import { installWolfproof, installedTags, missingTools, DONE } from "../plugins/wolfproof-review/scripts/setup.mjs";
 
 const REVIEW = fileURLToPath(new URL("../plugins/wolfproof-review/scripts/review.mjs", import.meta.url));
 
@@ -20,7 +21,8 @@ test("wolfproofCommand: the project's own install first, then WOLFPROOF_BIN in e
 
   // The version the project chose wins over the machine's.
   assert.deepEqual(at("/repo", "/opt/wolfproof"), { file: "node", args: ["/repo/node_modules/wolfproof/bin/validate.mjs"], via: "this project's node_modules/wolfproof" });
-  assert.match(at("/other", "").note, /not installed in this project \(node_modules\/wolfproof\) and WOLFPROOF_BIN is not set/);
+  assert.match(at("/other", "").note, /not installed in this project \(node_modules\/wolfproof\), WOLFPROOF_BIN is not set, and \/wolfproof-review --setup has not been run/);
+  assert.match(at("/other", "").note, /Run \/wolfproof-review --setup to install wolfproof/);
   assert.deepEqual(at("/other", "wolfproof"), { file: "wolfproof", args: [], via: "WOLFPROOF_BIN (wolfproof on PATH)" });
   assert.deepEqual(at("/other", "/opt/wolfproof/bin/validate.mjs"), { file: "node", args: ["/opt/wolfproof/bin/validate.mjs"], via: "WOLFPROOF_BIN (/opt/wolfproof/bin/validate.mjs)" });
   assert.deepEqual(at("/other", "/opt/wolfproof/"), { file: "node", args: ["/opt/wolfproof/bin/validate.mjs"], via: "WOLFPROOF_BIN (/opt/wolfproof/)" });
@@ -44,7 +46,8 @@ function setup() {
   const work = path.join(dir, "work");
   const tmp = path.join(dir, "tmp");
   const tools = path.join(dir, "tools");
-  for (const d of [work, tmp, path.join(tools, "wolfproof", "bin")]) mkdirSync(d, { recursive: true });
+  const home = path.join(dir, "home");
+  for (const d of [work, tmp, home, path.join(tools, "wolfproof", "bin")]) mkdirSync(d, { recursive: true });
   const git = (...a) => {
     const r = spawnSync("git", ["-c", "user.email=t@example.com", "-c", "user.name=t", "-c", "commit.gpgsign=false", ...a], { cwd: work, encoding: "utf8" });
     assert.equal(r.status, 0, r.stderr);
@@ -72,7 +75,8 @@ console.log(JSON.stringify({ project, exitCode: 1, blocking: 1, incomplete: fals
   writeFileSync(broken, "process.stderr.write('boom'); process.exit(3);\n");
   chmodSync(gate, 0o755);
   const review = (bin, cwd = work) => {
-    const env = { ...process.env, TMPDIR: tmp };
+    // A home of its own: a copy /wolfproof-review --setup installed on this machine is not one of the cases.
+    const env = { ...process.env, TMPDIR: tmp, HOME: home };
     delete env.WOLFPROOF_BIN;
     if (bin !== undefined) env.WOLFPROOF_BIN = bin;
     const r = spawnSync(process.execPath, [REVIEW, "local", "main"], { cwd, encoding: "utf8", env });
@@ -80,7 +84,7 @@ console.log(JSON.stringify({ project, exitCode: 1, blocking: 1, incomplete: fals
     const dirOf = /^instructions: (.*)$/m.exec(r.stdout)[1].replace(/\/prompt\.md$/, "");
     return { out: r.stdout, sorted: JSON.parse(readFileSync(path.join(dirOf, "sorted.json"), "utf8")) };
   };
-  return { tools, gate, broken, sub, review, done: () => rmSync(dir, { recursive: true, force: true }) };
+  return { dir, home, tools, gate, broken, sub, review, done: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
 test("a local review runs the wolfproof WOLFPROOF_BIN names, and says when it could not", () => {
@@ -95,7 +99,7 @@ test("a local review runs the wolfproof WOLFPROOF_BIN names, and says when it co
     }
 
     const none = s.review(undefined);
-    assert.match(none.out, /WOLFPROOF_BIN is not set, so there are no scanner findings/);
+    assert.match(none.out, /WOLFPROOF_BIN is not set, and \/wolfproof-review --setup has not been run, so there are no scanner findings/);
     assert.ok(!none.sorted.scan.ran);
 
     assert.match(s.review("wolfproof-not-on-this-path").out, /wolfproof, from WOLFPROOF_BIN \(wolfproof-not-on-this-path on PATH\), did not produce a result \(it was not found\)/);
@@ -159,5 +163,116 @@ exec "${realGit}" "$@"
     assert.match(readFileSync(path.join(dirOf, "diff.patch"), "utf8"), /\+\+\+ b\/app\.py\n@@ -1,0 \+2 @@/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---- /wolfproof-review --setup -------------------------------------------------------------------
+
+const PINNED = JSON.parse(readFileSync(new URL("../plugins/wolfproof-review/rulebook/SOURCE.json", import.meta.url), "utf8")).tag;
+
+test("wolfproofCommand: the copy --setup installed comes after the project's own and WOLFPROOF_BIN", () => {
+  const files = new Set(["/repo/node_modules/wolfproof/bin/validate.mjs", "/opt/wolfproof/bin/validate.mjs"]);
+  const fs = { exists: (p) => files.has(p), isDir: () => false };
+  const setup = (installed) => ({ root: "/home/me/.wolfproof-review/wolfproof", pinned: "v1.21.1", installed });
+  const at = (root, bin, installed) => wolfproofCommand(root, { WOLFPROOF_BIN: bin, HOME: "/home/me" }, fs, "node", "/", setup(installed));
+
+  assert.equal(setupRoot("/home/me"), "/home/me/.wolfproof-review/wolfproof");
+  assert.deepEqual(at("/other", "", ["v1.21.1", "v1.20.0"]), { file: "node", args: ["/home/me/.wolfproof-review/wolfproof/v1.21.1/bin/validate.mjs"], via: "/wolfproof-review --setup (wolfproof v1.21.1)" });
+  // Only an earlier release installed: it runs, and the review says to set up the pinned one.
+  const older = at("/other", "", ["v1.9.0", "v1.20.0"]);
+  assert.deepEqual(older.args, ["/home/me/.wolfproof-review/wolfproof/v1.20.0/bin/validate.mjs"]);
+  assert.match(older.warn, /wolfproof v1\.20\.0 ran, from an earlier \/wolfproof-review --setup, but this plugin pins v1\.21\.1\. Run \/wolfproof-review --setup/);
+  // The project's own install and WOLFPROOF_BIN are choices someone made, so they win.
+  assert.equal(at("/repo", "", ["v1.21.1"]).via, "this project's node_modules/wolfproof");
+  assert.equal(at("/other", "/opt/wolfproof/bin/validate.mjs", ["v1.21.1"]).via, "WOLFPROOF_BIN (/opt/wolfproof/bin/validate.mjs)");
+  assert.ok(at("/other", "", []).note);
+
+  assert.equal(pickSetupCopy(["v1.2.10", "v1.2.9", "junk"], "v9.0.0").tag, "v1.2.10", "the newest by version, not by name");
+  assert.equal(pickSetupCopy([], "v1.0.0"), null);
+});
+
+test("missingTools reads the tools wolfproof --version lists as not found", () => {
+  const report = "wolfproof 1.21.1\n  secret-guard     v1.1.0  node_modules x\ntools on PATH\n  node             26.5.1\n  gitleaks         not found\n  semgrep          1.180.0\n  docker           not found\n";
+  assert.deepEqual(missingTools(report), ["gitleaks", "docker"]);
+  assert.deepEqual(missingTools("wolfproof 1.0.0\n"), []);
+});
+
+/**
+ * A stand-in for wolfproof's repository: release `tag`, whose package.json says `version`, with a
+ * lockfile npm ci installs offline, and a bin/validate.mjs that answers --version and . --json.
+ */
+function fakeWolfproofRepo(dir, tag, version = tag.slice(1)) {
+  const repo = path.join(dir, "wolfproof-src");
+  rmSync(repo, { recursive: true, force: true });
+  mkdirSync(path.join(repo, "bin"), { recursive: true });
+  writeFileSync(path.join(repo, "package.json"), JSON.stringify({ name: "wolfproof", version, type: "module" }));
+  writeFileSync(path.join(repo, "package-lock.json"), JSON.stringify({ name: "wolfproof", version, lockfileVersion: 3, requires: true, packages: { "": { name: "wolfproof", version } } }));
+  writeFileSync(
+    path.join(repo, "bin", "validate.mjs"),
+    `if (process.argv[2] === "--version") { console.log("wolfproof ${version}\\ntools on PATH\\n  gitleaks         8.30.1\\n  semgrep          not found"); process.exit(0); }
+if (process.argv[2] !== "." || process.argv[3] !== "--json") process.exit(2);
+console.log(JSON.stringify({ project: process.cwd(), exitCode: 1, blocking: 1, incomplete: false, couldNotRun: [], reviewable: [],
+  findings: [{ severity: "blocking", message: "sast: sql-injection — request data reaches a SQL statement: app.py:2" }], advisories: [] }));
+`
+  );
+  const git = (...a) => assert.equal(spawnSync("git", ["-c", "user.email=t@example.com", "-c", "user.name=t", "-c", "commit.gpgsign=false", ...a], { cwd: repo }).status, 0);
+  git("init", "-q");
+  git("add", "-A");
+  git("commit", "-qm", "release");
+  git("tag", tag);
+  return `file://${repo}`;
+}
+
+test("setup installs the release once, in its own folder, and a review then runs it", () => {
+  const s = setup();
+  try {
+    const root = setupRoot(s.home);
+    const url = fakeWolfproofRepo(s.dir, PINNED);
+    const first = installWolfproof({ root, tag: PINNED, url });
+    assert.equal(first.fresh, true);
+    assert.equal(first.dir, path.join(root, PINNED));
+    assert.match(first.commit, /^[0-9a-f]{40}$/);
+    assert.deepEqual(installedTags(root), [PINNED]);
+    assert.deepEqual(readdirSync(root), [PINNED], "no partial folder left beside it");
+    assert.equal(installWolfproof({ root, tag: PINNED, url }).fresh, false, "a second setup changes nothing");
+
+    // No node_modules/wolfproof and no WOLFPROOF_BIN: the review runs the copy setup installed.
+    const { out, sorted } = s.review(undefined);
+    assert.match(out, new RegExp(`^wolfproof: /wolfproof-review --setup \\(wolfproof ${PINNED.replace(/\./g, "\\.")}\\)$`, "m"));
+    assert.doesNotMatch(out, /no scanner findings|^note:/m);
+    assert.ok(sorted.scan.ran);
+    assert.deepEqual(sorted.findings.map((f) => [f.group, f.check]), [["changed-line", "sast"]]);
+  } finally {
+    s.done();
+  }
+});
+
+test("a review with only an earlier setup runs it and says to set up the pinned release", () => {
+  const s = setup();
+  try {
+    const root = setupRoot(s.home);
+    installWolfproof({ root, tag: "v0.0.1", url: fakeWolfproofRepo(s.dir, "v0.0.1") });
+    const { out, sorted } = s.review(undefined);
+    assert.match(out, new RegExp(`^note: wolfproof v0\\.0\\.1 ran, from an earlier /wolfproof-review --setup, but this plugin pins ${PINNED.replace(/\./g, "\\.")}`, "m"));
+    assert.ok(sorted.scan.ran);
+  } finally {
+    s.done();
+  }
+});
+
+test("setup refuses a tag whose package is another version, and leaves nothing a review would run", () => {
+  const s = setup();
+  try {
+    const root = setupRoot(s.home);
+    const url = fakeWolfproofRepo(s.dir, "v2.0.0", "1.9.9");
+    assert.throws(() => installWolfproof({ root, tag: "v2.0.0", url }), /the tag v2\.0\.0 at .* is wolfproof 1\.9\.9, not 2\.0\.0/);
+    assert.deepEqual(readdirSync(root), [], "the partial clone is removed");
+    assert.throws(() => installWolfproof({ root, tag: "main", url }), /not a release tag: main/);
+    // A folder without the finished marker is not an install.
+    mkdirSync(path.join(root, "v3.0.0", "bin"), { recursive: true });
+    assert.deepEqual(installedTags(root), []);
+    assert.ok(!readdirSync(path.join(root, "v3.0.0")).includes(DONE));
+  } finally {
+    s.done();
   }
 });

@@ -653,25 +653,61 @@ export function sameBase(reviewed, requested) {
 
 // ---- Finding wolfproof for a local review (review.mjs local) ----------------------------------
 
+/** Where `/wolfproof-review --setup` installs wolfproof, one folder per release tag. */
+export function setupRoot(home) {
+  return path.join(home, ".wolfproof-review", "wolfproof");
+}
+
+const tagParts = (t) => (/^v(\d+)\.(\d+)\.(\d+)$/.exec(t) || []).slice(1).map(Number);
+const newerFirst = (a, b) => {
+  const [x, y] = [tagParts(a), tagParts(b)];
+  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return y[i] - x[i];
+  return 0;
+};
+
+/**
+ * Which copy `--setup` installed a local review should run: the plugin's pinned tag when it is there,
+ * else the newest other one, with a warning that it is not the pinned release. `installed` is the tags
+ * with a finished install under setupRoot. Null when there is none.
+ * @returns {{tag: string, warn?: string} | null}
+ */
+export function pickSetupCopy(installed, pinned) {
+  const tags = installed.filter((t) => tagParts(t).length === 3).sort(newerFirst);
+  if (tags.includes(pinned)) return { tag: pinned };
+  if (!tags.length) return null;
+  return {
+    tag: tags[0],
+    warn: `wolfproof ${tags[0]} ran, from an earlier /wolfproof-review --setup, but this plugin pins ${pinned}. Run /wolfproof-review --setup to install ${pinned}.`,
+  };
+}
+
 /**
  * How a local review runs wolfproof: the project's own install first, the version the project chose,
- * then WOLFPROOF_BIN. WOLFPROOF_BIN names wolfproof's bin/validate.mjs, its package directory, or a
- * command on PATH such as `wolfproof`. A relative path is taken from `cwd`, the directory the review
- * was started in, and comes back absolute, because wolfproof runs from the repository's top, which can
- * be another directory. `fs` is { exists(p), isDir(p) }, passed in for the tests.
- * @returns {{file: string, args: string[], via: string} | {note: string}}
+ * then WOLFPROOF_BIN, then the copy `/wolfproof-review --setup` installed. WOLFPROOF_BIN names
+ * wolfproof's bin/validate.mjs, its package directory, or a command on PATH such as `wolfproof`. A
+ * relative path is taken from `cwd`, the directory the review was started in, and comes back absolute,
+ * because wolfproof runs from the repository's top, which can be another directory. `fs` is
+ * { exists(p), isDir(p) }, passed in for the tests. `setup` is { root, pinned, installed }: setupRoot,
+ * the plugin's pinned tag, and the tags installed there.
+ * @returns {{file: string, args: string[], via: string, warn?: string} | {note: string}}
  *   `file` and `args` for spawnSync, with "." and "--json" still to add; or why it does not run.
  */
-export function wolfproofCommand(root, env, fs, node = process.execPath, cwd = process.cwd()) {
+export function wolfproofCommand(root, env, fs, node = process.execPath, cwd = process.cwd(), setup = null) {
   const sep = /[\\/]/;
   const own = `${root}/node_modules/wolfproof/bin/validate.mjs`;
   if (fs.exists(own)) return { file: node, args: [own], via: "this project's node_modules/wolfproof" };
   const bin = String(env.WOLFPROOF_BIN || "").trim();
   if (!bin) {
+    const copy = setup && pickSetupCopy(setup.installed, setup.pinned);
+    if (copy) {
+      const out = { file: node, args: [path.join(setup.root, copy.tag, "bin", "validate.mjs")], via: `/wolfproof-review --setup (wolfproof ${copy.tag})` };
+      return copy.warn ? { ...out, warn: copy.warn } : out;
+    }
     return {
       note:
-        "wolfproof is not installed in this project (node_modules/wolfproof) and WOLFPROOF_BIN is not set, so there are no " +
-        "scanner findings; the review uses the rulebook alone.",
+        "wolfproof is not installed in this project (node_modules/wolfproof), WOLFPROOF_BIN is not set, and /wolfproof-review --setup " +
+        "has not been run, so there are no scanner findings; the review uses the rulebook alone. Run /wolfproof-review --setup " +
+        "to install wolfproof for every project on this machine.",
     };
   }
   if (!sep.test(bin)) return { file: bin, args: [], via: `WOLFPROOF_BIN (${bin} on PATH)` };

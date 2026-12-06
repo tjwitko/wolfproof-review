@@ -78,14 +78,15 @@ wolfproof-review/
   plugins/wolfproof-review/
     .claude-plugin/plugin.json
     agents/wolfproof-reviewer.md           the prompt, the only copy
-    commands/wolfproof-review.md           local use: /wolfproof-review [base-branch]
+    commands/wolfproof-review.md           local use: /wolfproof-review [base-branch] | --setup
     rulebook/checks.md                     wolfproof's docs/checks.md at the pinned tag
     hooks/hooks.json                       local use: the pull-request hook (scripts/pr-hook.mjs)
-    scripts/review.mjs                     the CLI: sort, prompt, existing, run, check, summary, local
+    scripts/review.mjs                     the CLI: sort, prompt, existing, run, check, summary, outcome, local, setup
     scripts/lib.mjs                        the sort, the summary and the prompt; no network
     scripts/agent.mjs                      the review loop and its four tools
     scripts/providers.mjs                  the Anthropic and OpenAI-compatible adapters
     scripts/github.mjs                     GitHub's API: comments and the pull request's files
+    scripts/setup.mjs                      local use: /wolfproof-review --setup installs the pinned wolfproof
   .github/workflows/review.yml             the reusable workflow teams call (on: workflow_call)
   .github/workflows/ci.yml                 tests, actionlint, and the rulebook check
   .github/workflows/self-review.yml        this repository's own pull requests, at their own version
