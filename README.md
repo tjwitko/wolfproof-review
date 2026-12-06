@@ -134,21 +134,35 @@ claude plugin update wolfproof-review@wolfproof-review
 It reviews your branch against `main`, uncommitted changes to tracked files included, and prints the
 comments in the chat instead of posting them.
 - **With wolfproof,** it runs wolfproof first. wolfproof runs your tests and builds, so this can take
-  a few minutes. It looks in two places:
+  a few minutes. The plugin does not install wolfproof by itself; the simplest way is to run, once
+  per machine:
+
+  ```text
+  /wolfproof-review --setup
+  ```
+
+  That installs wolfproof at the release this plugin pins, under `~/.wolfproof-review/wolfproof/`.
+  It installs the commit the plugin was released with, and refuses if the tag has since moved. It
+  runs no install scripts, and prints the commits of wolfproof and its four guard packages. Then it
+  lists the scanners missing from your `PATH` (`gitleaks` and `osv-scanner` for every project,
+  `semgrep` and others by language: see wolfproof's
+  [Requirements](https://github.com/tjwitko/wolfproof#requirements)). A check whose scanner is
+  missing is reported as could-not-run. After a plugin update that moves the pin, run it again; until
+  then the review uses the earlier copy and says so.
+
+  A review looks in three places, in this order:
   - **the project's own install,** `node_modules/wolfproof`
-    (`npm install --save-dev github:tjwitko/wolfproof#v1.21.1`), which wins when it is there, since it
-    is the version the project chose;
-  - **`WOLFPROOF_BIN`,** for a repository that does not install it, such as one that is not a Node
-    project. Set it to wolfproof's directory, to its `bin/validate.mjs`, or to a command on your
-    `PATH` such as `wolfproof`. Set it where Claude Code's commands see it, for example under `env` in
-    `~/.claude/settings.json`:
+    (`npm install --save-dev github:tjwitko/wolfproof#v1.21.1`), since it is the version the project
+    chose;
+  - **`WOLFPROOF_BIN`,** for a copy of your own. Set it to wolfproof's directory, to its
+    `bin/validate.mjs`, or to a command on your `PATH` such as `wolfproof`, where Claude Code's
+    commands see it, for example under `env` in `~/.claude/settings.json`:
 
     ```json
     { "env": { "WOLFPROOF_BIN": "~/tools/wolfproof" } }
     ```
 
-    One way to get a copy: `git clone --branch v1.21.1 https://github.com/tjwitko/wolfproof ~/tools/wolfproof`,
-    then `npm ci` inside it.
+  - **the copy `--setup` installed.**
 - **Without wolfproof,** it reviews against the rulebook alone and says so. Add `--no-scan` to skip the
   scan deliberately.
 

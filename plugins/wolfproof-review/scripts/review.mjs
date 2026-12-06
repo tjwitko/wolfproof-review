@@ -11,7 +11,9 @@
 //   review.mjs check    --diff F --since ISO --out F     (the same variables)
 //   review.mjs summary  --sorted F [--status STATUS] [--run F] [--check F] [--note TEXT] [--on-unfinished warn|fail] [--post]
 //   review.mjs outcome  --plan STATUS [--run F] [--on-unfinished warn|fail]      (GITHUB_OUTPUT, when set)
-//   review.mjs local    [base] [--no-scan]           (wolfproof: node_modules/wolfproof, else WOLFPROOF_BIN)
+//   review.mjs local    [base] [--no-scan]           (wolfproof: node_modules/wolfproof, else WOLFPROOF_BIN,
+//                                                    else the copy setup installed)
+//   review.mjs setup                                 (or local --setup: install the pinned wolfproof once per machine)
 //
 // Exit 0, or 2 on a usage error. A GitHub call that fails is reported and, for `summary --post`,
 // does not fail the step: the job summary still carries the text. `run` exits 1 when the review did
@@ -24,7 +26,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { sortFindings, renderSummary, buildPrompt, offDiff, parseDiff, changedFromPatches, diffDisagreement, localDirName, STAMP, wolfproofCommand, reviewOutcome, finalStatus } from "./lib.mjs";
+import { sortFindings, renderSummary, buildPrompt, offDiff, parseDiff, changedFromPatches, diffDisagreement, localDirName, STAMP, wolfproofCommand, reviewOutcome, finalStatus, setupRoot } from "./lib.mjs";
+import { installWolfproof, installedTags, missingTools } from "./setup.mjs";
 import { botReviewComments, postInlineComment, pullFiles, upsertSummary } from "./github.mjs";
 import { makeTools, runReview, logSafe } from "./agent.mjs";
 import { adapter } from "./providers.mjs";
@@ -302,7 +305,57 @@ function defaultBase(cwd) {
   return null;
 }
 
+// The wolfproof release this plugin pins: the tag its rulebook copy comes from and the commit that tag
+// pointed to, which the pin step moves together.
+function pinnedWolfproof() {
+  const src = readJson(path.join(PLUGIN, "rulebook", "SOURCE.json")) || {};
+  if (!/^v\d+\.\d+\.\d+$/.test(src.tag || "") || !/^[0-9a-f]{40}$/.test(src.commit || "") || !/^[\w.-]+\/[\w.-]+$/.test(src.repository || "")) {
+    throw new Error("rulebook/SOURCE.json does not name a wolfproof repository, release tag and commit");
+  }
+  return { tag: src.tag, commit: src.commit, url: `https://github.com/${src.repository}` };
+}
+
+function setup() {
+  const { tag, commit, url } = pinnedWolfproof();
+  const root = setupRoot(os.homedir());
+  if (!installedTags(root).includes(tag)) console.log(`Installing wolfproof ${tag} from ${url} into ${path.join(root, tag)} ...`);
+  let done;
+  try {
+    done = installWolfproof({ root, tag, commit, url });
+  } catch (err) {
+    console.error(`wolfproof-review: setup failed: ${err.message}`);
+    process.exit(1);
+  }
+  console.log(done.fresh ? `Installed wolfproof ${tag} at ${done.dir}.` : `wolfproof ${tag} is already installed at ${done.dir}.`);
+  // What runs when a review runs the gate: the commit checked against the plugin's pin, and the guard
+  // packages at the commits wolfproof's package-lock names. No install script ran.
+  console.log(`  ${"wolfproof".padEnd(30)} ${tag.slice(1)}  commit ${done.commit} (the commit this plugin pins)`);
+  for (const p of done.packages) console.log(`  ${p.name.padEnd(30)} ${p.version}  commit ${p.commit || "(not a git dependency)"}`);
+  // wolfproof's own report: its controls, and every scanner it may call, found or not.
+  const r = spawnSync(process.execPath, [path.join(done.dir, "bin", "validate.mjs"), "--version"], { cwd: done.dir, encoding: "utf8" });
+  if (r.status !== 0) {
+    console.error(`wolfproof-review: the installed wolfproof did not start (exit ${r.status}): ${String(r.stderr).trim().slice(0, 500)}`);
+    process.exit(1);
+  }
+  console.log(`\n${r.stdout.trimEnd()}`);
+  const missing = missingTools(r.stdout);
+  const requirements = `${url}/tree/${tag}#requirements`;
+  if (missing.length) {
+    console.log(
+      `\nNot on PATH: ${missing.join(", ")}. A check that needs one is reported as could-not-run, never skipped.` +
+        (missing.some((t) => ["gitleaks", "osv-scanner"].includes(t)) ? " Every project needs gitleaks and osv-scanner." : "") +
+        ` Which a project needs, by language, and how to install them: ${requirements}`
+    );
+  } else console.log("\nEvery scanner wolfproof may call is on PATH.");
+  const older = installedTags(root).filter((t) => t !== tag);
+  if (older.length) console.log(`Earlier setups you can delete: ${older.map((t) => path.join(root, t)).join(", ")}`);
+  console.log(
+    "\nLocal reviews now run this copy in any project that has no node_modules/wolfproof of its own, unless WOLFPROOF_BIN is set."
+  );
+}
+
 function local(o) {
+  if (o.setup !== undefined) return setup();
   const cwd = git(["rev-parse", "--show-toplevel"], process.cwd()).trim();
   const base = o._[1] || defaultBase(cwd);
   if (!base) {
@@ -324,7 +377,10 @@ function local(o) {
   let scannedWith = "";
   // A relative WOLFPROOF_BIN is from the directory the review was started in, not the repository's top.
   const fsys = { exists: existsSync, isDir: (p) => statSync(p).isDirectory() };
-  const gate = o["no-scan"] ? null : wolfproofCommand(cwd, process.env, fsys, process.execPath, process.cwd());
+  const root = setupRoot(os.homedir());
+  const installed = { root, pinned: pinnedWolfproof().tag, installed: installedTags(root) };
+  const gate = o["no-scan"] ? null : wolfproofCommand(cwd, process.env, fsys, process.execPath, process.cwd(), installed);
+  if (gate?.warn) console.log(`note: ${gate.warn}`);
   if (!gate) scanNote = "Scan skipped (--no-scan).";
   else if (gate.note) scanNote = gate.note;
   else {
@@ -366,7 +422,7 @@ function local(o) {
 }
 
 const o = opts(process.argv.slice(2));
-const commands = { sort, prompt, existing, run: review, check, summary, outcome, local };
+const commands = { sort, prompt, existing, run: review, check, summary, outcome, local, setup };
 const run = commands[o._[0]];
 if (!run) {
   console.error(`usage: review.mjs <${Object.keys(commands).join("|")}> ...`);

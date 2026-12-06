@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { FILES, actionOutputs, changedPaths, notAtMain, pinEdits } from "../scripts/pin-wolfproof.mjs";
+import { FILES, actionOutputs, changedPaths, notAtMain, pinEdits, sourceEdit, tagCommit } from "../scripts/pin-wolfproof.mjs";
 
 const read = (k) => readFileSync(new URL(`../${FILES[k]}`, import.meta.url), "utf8");
 const files = () => ({ workflow: read("workflow"), readme: read("readme"), plugin: read("plugin") });
@@ -103,4 +103,21 @@ test("a pin is made only from HEAD at origin/main", () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("a pin records the commit the new tag points to, beside the tag", () => {
+  const A = "2bcea48bfad6cc3a6fddb86f6fc0b23d072399a5";
+  const C = "5eede076070986879dd7a8c15d927a4eb6c0871b";
+  // An annotated tag: the peeled line is the commit. A lightweight one has only its own line.
+  assert.equal(tagCommit(`${A}\trefs/tags/v1.21.1\n${C}\trefs/tags/v1.21.1^{}\n`, "v1.21.1"), C);
+  assert.equal(tagCommit(`${C}\trefs/tags/v1.21.1\n`, "v1.21.1"), C);
+  assert.equal(tagCommit("", "v1.21.1"), null);
+  assert.equal(tagCommit(`${C}\trefs/tags/v1.21.10\n`, "v1.21.1"), null);
+
+  const source = read("source");
+  const out = sourceEdit(source, "v9.9.9", C.replace(/5/g, "6"));
+  assert.equal(JSON.parse(out).tag, "v9.9.9");
+  assert.equal(JSON.parse(out).commit, C.replace(/5/g, "6"));
+  assert.equal(out.split("\n").length, source.split("\n").length, "the layout is kept");
+  assert.throws(() => sourceEdit('{ "tag": "v1.0.0" }', "v2.0.0", C), /no commit field/);
 });

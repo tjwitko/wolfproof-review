@@ -42,7 +42,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Compare with wolfproof's checks.md at the pinned tag
+      - name: Compare with wolfproof's checks.md at the pinned tag, and the tag with the pinned commit
         run: |
           src=plugins/wolfproof-review/rulebook/SOURCE.json
           url="https://raw.githubusercontent.com/$(jq -r .repository "$src")/$(jq -r .tag "$src")/$(jq -r .path "$src")"
@@ -52,3 +52,12 @@ jobs:
             exit 1
           fi
           echo "rulebook matches $url"
+          # The tag must still point to the commit SOURCE.json records: /wolfproof-review --setup installs
+          # that commit and refuses a tag that moved, so a moved tag shows up here first.
+          repo=$(jq -r .repository "$src"); tag=$(jq -r .tag "$src"); want=$(jq -r .commit "$src")
+          got=$(git ls-remote "https://github.com/$repo" "refs/tags/$tag" "refs/tags/$tag^{}" | awk -v t="refs/tags/$tag" '$2==t"^{}"{p=$1} $2==t{c=$1} END{print (p!=""?p:c)}')
+          if [ "$got" != "$want" ]; then
+            echo "::error::$repo's tag $tag points to ${got:-nothing}, but SOURCE.json pins $want."
+            exit 1
+          fi
+          echo "tag $tag points to $want, as pinned"

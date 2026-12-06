@@ -1,12 +1,12 @@
 ---
 description: Review this branch's changes against wolfproof's rules, commenting only on lines it changed
-argument-hint: "[base-branch] [--no-scan]"
+argument-hint: "[base-branch] [--no-scan] | --setup"
 allowed-tools: ["Bash(node \"${CLAUDE_PLUGIN_ROOT}/scripts/review.mjs\" local:*)", "Read", "Grep", "Glob"]
 ---
 
 Prepare the review inputs by running this command, with a Bash timeout of 900000 ms. When wolfproof
-is installed in this project, or WOLFPROOF_BIN names a copy, the command runs it, and wolfproof runs
-the project's tests and builds, which can take several minutes:
+is installed in this project, WOLFPROOF_BIN names a copy, or `--setup` has installed one, the command
+runs it, and wolfproof runs the project's tests and builds, which can take several minutes:
 
 ```bash
 node "${CLAUDE_PLUGIN_ROOT}/scripts/review.mjs" local $ARGUMENTS
@@ -14,8 +14,13 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/review.mjs" local $ARGUMENTS
 
 If it fails, show its error output and stop.
 
+With `--setup` in the arguments the command reviews nothing: it installs wolfproof at the release
+this plugin pins, for every project on this machine, and lists the scanners missing from PATH. Show
+its output as it is, then stop. Add `--setup` only when the user typed it.
+
 Otherwise its last line names an instructions file. Read that file and follow it exactly: it is the
 wolfproof reviewer's instructions with this run's paths. If the command printed a note about
-wolfproof not running, repeat that note in one line at the top of your reply.
+wolfproof, that it did not run or ran an older release, repeat that note in one line at the top of
+your reply.
 
 Do not edit any file. This is a review only.

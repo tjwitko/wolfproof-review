@@ -15,6 +15,8 @@ test("the workflow's wolfproof version matches its uses: pins and the rulebook c
   assert.equal(pins.length, 2);
   assert.deepEqual(pins, [wolfproof, wolfproof]);
   assert.equal(JSON.parse(read("plugins/wolfproof-review/rulebook/SOURCE.json")).tag, wolfproof);
+  // The commit the tag points to, which --setup installs and CI checks the tag still points to.
+  assert.match(JSON.parse(read("plugins/wolfproof-review/rulebook/SOURCE.json")).commit, /^[0-9a-f]{40}$/);
 });
 
 test("the workflow's own version matches the plugin's and the README's", () => {
