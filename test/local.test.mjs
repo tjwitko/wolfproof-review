@@ -166,6 +166,113 @@ exec "${realGit}" "$@"
   }
 });
 
+// ---- /wolfproof-review --all ---------------------------------------------------------------------
+
+// A repository with no main or master, so a review of a change has no base to find, and a stand-in
+// for wolfproof that reports findings on lines no change touches.
+function auditRepo() {
+  const dir = realpathSync(mkdtempSync(path.join(os.tmpdir(), "wr-audit-")));
+  const work = path.join(dir, "work");
+  const tmp = path.join(dir, "tmp");
+  const home = path.join(dir, "home");
+  for (const d of [path.join(work, "lib"), tmp, home]) mkdirSync(d, { recursive: true });
+  const git = (...a) => {
+    const r = spawnSync("git", ["-c", "user.email=t@example.com", "-c", "user.name=t", "-c", "commit.gpgsign=false", ...a], { cwd: work, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout;
+  };
+  git("init", "-q", "-b", "trunk");
+  writeFileSync(path.join(work, "app.py"), "import os\nos.system('ls ' + name)\n");
+  writeFileSync(path.join(work, "lib", "old.py"), "x = 1\ny = 2\nKEY = 'sk-live'\n");
+  git("add", "-A");
+  git("commit", "-qm", "only commit");
+  const gate = path.join(dir, "gate.mjs");
+  writeFileSync(
+    gate,
+    `if (process.argv[2] !== "." || process.argv[3] !== "--json") process.exit(2);
+console.log(JSON.stringify({ project: process.cwd(), exitCode: 1, blocking: 2, couldNotRun: ["semgrep"],
+  findings: [{ message: "secrets: a key is committed: lib/old.py:3" }, { message: "sast: command-injection — input reaches a shell: app.py:2" }],
+  advisories: [{ message: "deps: a package is two majors behind" }] }));
+`
+  );
+  const run = (args, bin = gate) => {
+    const env = { ...process.env, TMPDIR: tmp, HOME: home };
+    delete env.WOLFPROOF_BIN;
+    if (bin) env.WOLFPROOF_BIN = bin;
+    return spawnSync(process.execPath, [REVIEW, "local", ...args], { cwd: work, encoding: "utf8", env });
+  };
+  const dirOf = (out) => /^instructions: (.*)$/m.exec(out)[1].replace(/\/prompt\.md$/, "");
+  return { work, tmp, git, run, dirOf, done: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+test("--all audits the whole repository: every finding, the auditor's instructions, no base needed", () => {
+  const s = auditRepo();
+  try {
+    // Without --all there is no change to review here.
+    assert.equal(s.run([]).status, 2);
+
+    const r = s.run(["--all"]);
+    assert.equal(r.status, 0, r.stderr);
+    const head = s.git("rev-parse", "HEAD").trim();
+    assert.match(r.stdout, /^findings: 2 blocking, 1 advisory$/m);
+    assert.match(r.stdout, new RegExp(`^audit: the whole repository at ${head.slice(0, 7)} \\(2 files\\)$`, "m"));
+    assert.doesNotMatch(r.stdout, /^base:/m);
+    const dir = s.dirOf(r.stdout);
+    assert.match(path.basename(dir), /^wolfproof-review-[0-9a-f]{12}-audit$/);
+
+    const findings = JSON.parse(readFileSync(path.join(dir, "findings.json"), "utf8"));
+    assert.deepEqual(
+      findings.findings.map((f) => [f.severity, f.check, f.locations]),
+      [
+        ["blocking", "sast", [{ file: "app.py", line: 2 }]],
+        ["blocking", "secrets", [{ file: "lib/old.py", line: 3 }]],
+        ["advisory", "deps", []],
+      ]
+    );
+    assert.deepEqual(findings.scan.couldNotRun, ["semgrep"]);
+    assert.deepEqual(findings.meta, { head, scanNote: "", mode: "audit" });
+    assert.deepEqual(readFileSync(path.join(dir, "files.txt"), "utf8"), "app.py\nlib/old.py\n");
+
+    const prompt = readFileSync(path.join(dir, "prompt.md"), "utf8");
+    assert.match(prompt, /^You audit a whole repository/);
+    assert.match(prompt, new RegExp(`at commit ${head}, with any uncommitted changes`));
+    assert.match(prompt, /At most 30 findings of your own reading/);
+    assert.match(s.run(["--all", "--max-findings", "5"]).stdout, /instructions:/);
+    assert.match(readFileSync(path.join(dir, "prompt.md"), "utf8"), /At most 5 findings of your own reading/);
+
+    // An audit is not a review of a change: the pull-request hook's records are left alone.
+    assert.ok(!readdirSync(path.join(s.work, ".git")).includes("wolfproof-review.json"));
+    assert.ok(!readdirSync(s.tmp).some((n) => /^wolfproof-review-[0-9a-f]{12}$/.test(n)));
+  } finally {
+    s.done();
+  }
+});
+
+test("--all takes no base branch, and says when there are no scanner findings", () => {
+  const s = auditRepo();
+  try {
+    for (const args of [["--all", "trunk"], ["trunk", "--all"]]) {
+      const r = s.run(args);
+      assert.equal(r.status, 2, args.join(" "));
+      assert.match(r.stderr, /--all audits the whole repository and takes no base branch/);
+    }
+
+    const skipped = s.run(["--all", "--no-scan"]);
+    assert.equal(skipped.status, 0, skipped.stderr);
+    assert.match(skipped.stdout, /^Scan skipped \(--no-scan\)\.$/m);
+    assert.doesNotMatch(skipped.stdout, /^findings:/m);
+    const dir = s.dirOf(skipped.stdout);
+    assert.match(readFileSync(path.join(dir, "prompt.md"), "utf8"), /- Scan skipped \(--no-scan\)\. Say so at the top of the report\./);
+    assert.deepEqual(JSON.parse(readFileSync(path.join(dir, "findings.json"), "utf8")).findings, []);
+
+    const none = s.run(["--all"], null);
+    assert.equal(none.status, 0, none.stderr);
+    assert.match(none.stdout, /WOLFPROOF_BIN is not set, and \/wolfproof-review --setup has not been run, so there are no scanner findings/);
+  } finally {
+    s.done();
+  }
+});
+
 // ---- /wolfproof-review --setup -------------------------------------------------------------------
 
 const PINNED = JSON.parse(readFileSync(new URL("../plugins/wolfproof-review/rulebook/SOURCE.json", import.meta.url), "utf8")).tag;

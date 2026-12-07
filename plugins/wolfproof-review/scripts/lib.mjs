@@ -559,6 +559,51 @@ export function buildPrompt(agentMd, ctx) {
   return lines.join("\n") + "\n";
 }
 
+// ---- The audit: /wolfproof-review --all ---------------------------------------------------------
+
+/**
+ * Every finding wolfproof reported, for an audit of the whole repository: there is no change, so no
+ * group. Blocking first, then by check, so repeats of one check sit together.
+ * @param {{ result: object|null, files: string[], root?: string, ignore?: string[], meta?: object }} input
+ */
+export function auditFindings({ result, files, root = "", ignore = [], meta = {} }) {
+  const sorted = sortFindings({ result, diff: "", files, root, ignore, meta });
+  const findings = sorted.findings
+    .map(({ check, severity, message, locations }) => ({ check, severity, message, locations: locations.map(({ file, line }) => (line ? { file, line } : { file })) }))
+    .sort((a, b) => (a.severity === b.severity ? 0 : a.severity === "blocking" ? -1 : 1) || a.check.localeCompare(b.check));
+  const count = (s) => findings.filter((f) => f.severity === s).length;
+  return {
+    meta,
+    scan: sorted.scan,
+    files: files.length,
+    counts: { blocking: count("blocking"), advisory: count("advisory"), ignored: sorted.counts.ignored },
+    findings,
+  };
+}
+
+/**
+ * The auditor's instructions, with this run's paths and limits after them.
+ * @param {string} agentMd the agent file, front matter included
+ */
+export function buildAuditPrompt(agentMd, ctx) {
+  const lines = [
+    stripFrontMatter(agentMd).trim(),
+    "",
+    "## This run",
+    "",
+    `- The repository: \`${ctx.codeDir}\`, at commit ${ctx.head}, with any uncommitted changes to its files. Read files there.`,
+    `- Its tracked files, one per line: \`${ctx.filesPath}\` (${ctx.fileCount} files).`,
+    `- wolfproof's findings: \`${ctx.findingsPath}\`.`,
+    `- The rulebook: \`${ctx.rulebookPath}\`.`,
+    `- At most ${ctx.maxFindings} findings of your own reading, under "Not from a scanner".`,
+  ];
+  if (ctx.scanNote) lines.push(`- ${ctx.scanNote} Say so at the top of the report.`);
+  if (ctx.fileCount > ctx.largeRepo) {
+    lines.push(`- This repository is large (${ctx.fileCount} files). Start with the files that have findings, then the entry points: routes, handlers, authentication, and code that builds queries, commands, file paths or URLs.`);
+  }
+  return lines.join("\n") + "\n";
+}
+
 // ---- The pull-request hook (scripts/pr-hook.mjs) ----------------------------------------------
 
 /** The file in a repository's git directory that records the last local review: { head, base }. */

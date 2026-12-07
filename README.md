@@ -166,6 +166,29 @@ comments in the chat instead of posting them.
 - **Without wolfproof,** it reviews against the rulebook alone and says so. Add `--no-scan` to skip the
   scan deliberately.
 
+### Audit the whole repository
+
+A review covers one change. To check everything that is already there:
+
+```text
+/wolfproof-review --all
+```
+
+- **wolfproof runs as for a review,** on the whole repository, from the same three places.
+- **Every finding is in scope,** not only those on a change. Claude confirms the blocking ones in the
+  code, groups repeats of one check, and reads the code itself against the rulebook for what the
+  scanners missed, starting with the entry points.
+- **It writes one report in the chat,** in place of line comments: blocking, advisory, not from a
+  scanner, probably not a problem, and what it read and did not read. It takes no base branch, and
+  reviews the working tree, uncommitted changes included.
+- **At most 30 findings of its own reading;** `--max-findings N` changes that. Confirmed scanner
+  findings are all reported.
+- **It is not a review,** so it does not satisfy the pull-request hook below.
+- **It costs more than a review** on a large repository, since Claude reads well beyond a diff. For
+  the scanners alone, with no model, run wolfproof itself, from the copy `--setup` installed:
+  `node ~/.wolfproof-review/wolfproof/<tag>/bin/validate.mjs .`, where `<tag>` is the release
+  `--setup` printed.
+
 ### Before Claude opens a pull request
 
 The plugin adds a hook. When Claude runs `gh pr create` (or `gh pr new`), the hook checks whether
@@ -232,7 +255,8 @@ node --test 'test/*.test.mjs'
 - The scripts are plain Node with no dependencies, in `plugins/wolfproof-review/scripts/`. The
   review loop and its tools are `agent.mjs`; the provider adapters are `providers.mjs`.
 - The reviewer's instructions are in `plugins/wolfproof-review/agents/wolfproof-reviewer.md`, the only
-  copy. The workflow and the local command both read it.
+  copy. The workflow and the local command both read it. The auditor's, for `--all`, are in
+  `plugins/wolfproof-review/agents/wolfproof-auditor.md`.
 - `plugins/wolfproof-review/rulebook/checks.md` is wolfproof's rulebook at the pinned tag. CI fails if
   the copy drifts.
 - This repository reviews its own pull requests with the workflow at the pull request's version.

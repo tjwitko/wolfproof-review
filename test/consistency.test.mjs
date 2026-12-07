@@ -77,8 +77,9 @@ test("the plugin's hooks run scripts that exist, on the commands that open a pul
 
 test("the reviewer's tools are read-only, and only the review step holds the key", async () => {
   // Locally, Claude Code runs the agent with these tools; in the workflow, agent.mjs's four.
-  const agent = read("plugins/wolfproof-review/agents/wolfproof-reviewer.md");
-  assert.match(agent, /^tools: Read, Grep, Glob$/m);
+  for (const name of ["wolfproof-reviewer", "wolfproof-auditor"]) {
+    assert.match(read(`plugins/wolfproof-review/agents/${name}.md`), /^tools: Read, Grep, Glob$/m, name);
+  }
   const { TOOLS } = await import("../plugins/wolfproof-review/scripts/agent.mjs");
   assert.deepEqual(TOOLS.map((t) => t.name), ["read_file", "grep", "glob", "create_inline_comment"]);
   for (const file of [".github/workflows/review.yml", ".github/workflows/ci.yml", ".github/workflows/self-review.yml"]) {

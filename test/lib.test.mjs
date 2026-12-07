@@ -20,6 +20,8 @@ import {
   offDiff,
   buildPrompt,
   stripFrontMatter,
+  auditFindings,
+  buildAuditPrompt,
 } from "../plugins/wolfproof-review/scripts/lib.mjs";
 
 const fx = (n) => readFileSync(new URL(`./fixtures/${n}`, import.meta.url), "utf8");
@@ -198,6 +200,44 @@ test("the prompt is the agent's instructions with this run after them", () => {
   assert.match(local, /local — print the review/);
   assert.ok(!/mcp__github_inline_comment/.test(local.split("## This run")[1]));
   assert.match(local, /This change is large \(4000/);
+});
+
+test("an audit keeps every finding, the ones a change would call elsewhere too, blocking first", () => {
+  // The same fixture a review sorts: as a review, only app/views.py:22 is on the change.
+  const review = sortFindings({ result, diff, files });
+  assert.ok(review.counts.elsewhere > 0);
+  const a = auditFindings({ result, files, meta: { head: "abc1234", mode: "audit" } });
+  assert.equal(a.findings.length, review.findings.length);
+  assert.equal(a.files, files.length);
+  assert.deepEqual(a.counts, { blocking: review.findings.filter((f) => f.severity === "blocking").length, advisory: review.findings.filter((f) => f.severity === "advisory").length, ignored: 0 });
+  assert.ok(a.findings.every((f) => !("group" in f) && !("related" in f) && f.locations.every((l) => !("group" in l))));
+  const sev = a.findings.map((f) => f.severity);
+  assert.deepEqual(sev, [...sev].sort((x, y) => (x === y ? 0 : x === "blocking" ? -1 : 1)));
+  // Repeats of one check sit together within a severity.
+  const blockingChecks = a.findings.filter((f) => f.severity === "blocking").map((f) => f.check);
+  assert.deepEqual(blockingChecks, [...blockingChecks].sort());
+  // The legacy injections a review leaves to the summary are here, on their lines.
+  assert.ok(a.findings.some((f) => f.locations.some((l) => l.file === "lib/run.js" && l.line === 4)));
+  assert.equal(a.meta.mode, "audit");
+  assert.ok(a.scan.ran);
+  assert.deepEqual(auditFindings({ result: null, files }), { meta: {}, scan: { ran: false }, files: files.length, counts: { blocking: 0, advisory: 0, ignored: 0 }, findings: [] });
+});
+
+test("the audit prompt is the auditor's instructions with this run after them", () => {
+  const agent = readFileSync(new URL("../plugins/wolfproof-review/agents/wolfproof-auditor.md", import.meta.url), "utf8");
+  const ctx = { codeDir: "/repo", head: "abc1234", filesPath: "/t/files.txt", fileCount: 12, findingsPath: "/t/findings.json", rulebookPath: "/p/checks.md", maxFindings: 30, scanNote: "", largeRepo: 400 };
+  const p = buildAuditPrompt(agent, ctx);
+  assert.match(p, /^You audit a whole repository/);
+  const run = p.split("## This run")[1];
+  assert.match(run, /`\/repo`, at commit abc1234/);
+  assert.match(run, /`\/t\/files\.txt` \(12 files\)/);
+  assert.match(run, /`\/t\/findings\.json`/);
+  assert.match(run, /`\/p\/checks\.md`/);
+  assert.match(run, /At most 30 findings of your own reading/);
+  assert.doesNotMatch(run, /diff|comment|large|Say so at the top/i);
+  const big = buildAuditPrompt(agent, { ...ctx, fileCount: 900, scanNote: "Scan skipped (--no-scan)." }).split("## This run")[1];
+  assert.match(big, /This repository is large \(900 files\)/);
+  assert.match(big, /- Scan skipped \(--no-scan\)\. Say so at the top of the report\./);
 });
 
 test("a real wolfproof result with infrastructure findings sorts without a diff", () => {
