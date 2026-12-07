@@ -1,6 +1,6 @@
 ---
-description: Review this branch's changes against wolfproof's rules, commenting only on lines it changed
-argument-hint: "[base-branch] [--no-scan] | --setup"
+description: Review this branch's changes against wolfproof's rules, commenting only on lines it changed; or, with --all, audit the whole repository
+argument-hint: "[base-branch] [--no-scan] | --all [--no-scan] | --setup"
 allowed-tools: ["Bash(node \"${CLAUDE_PLUGIN_ROOT}/scripts/review.mjs\" local:*)", "Read", "Grep", "Glob"]
 ---
 
@@ -18,8 +18,13 @@ With `--setup` in the arguments the command reviews nothing: it installs wolfpro
 this plugin pins, for every project on this machine, and lists the scanners missing from PATH. Show
 its output as it is, then stop. Add `--setup` only when the user typed it.
 
+With `--all` the command reviews no change: it prepares an audit of the whole repository at its
+current state, every finding in scope and no base branch. Its instructions file is the auditor's,
+which asks for one report in your reply in place of line comments. Add `--all` when the user asks to
+audit or review the whole repository rather than a change.
+
 Otherwise its last line names an instructions file. Read that file and follow it exactly: it is the
-wolfproof reviewer's instructions with this run's paths. If the command printed a note about
+wolfproof reviewer's instructions, or with `--all` the auditor's, with this run's paths. If the command printed a note about
 wolfproof, that it did not run or ran an older release, repeat that note in one line at the top of
 your reply.
 

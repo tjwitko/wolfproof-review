@@ -78,11 +78,12 @@ wolfproof-review/
   plugins/wolfproof-review/
     .claude-plugin/plugin.json
     agents/wolfproof-reviewer.md           the prompt, the only copy
-    commands/wolfproof-review.md           local use: /wolfproof-review [base-branch] | --setup
+    agents/wolfproof-auditor.md            local use: the prompt for /wolfproof-review --all
+    commands/wolfproof-review.md           local use: /wolfproof-review [base-branch] | --all | --setup
     rulebook/checks.md                     wolfproof's docs/checks.md at the pinned tag
     hooks/hooks.json                       local use: the pull-request hook (scripts/pr-hook.mjs)
     scripts/review.mjs                     the CLI: sort, prompt, existing, run, check, summary, outcome, local, setup
-    scripts/lib.mjs                        the sort, the summary and the prompt; no network
+    scripts/lib.mjs                        the sort, the summary and the prompts; no network
     scripts/agent.mjs                      the review loop and its four tools
     scripts/providers.mjs                  the Anthropic and OpenAI-compatible adapters
     scripts/github.mjs                     GitHub's API: comments and the pull request's files
@@ -122,7 +123,9 @@ and later `fail-on: new-blocking` (phase 3).
 For local use: `/plugin marketplace add tjwitko/wolfproof-review`, then install `wolfproof-review`,
 then `/wolfproof-review main`. If wolfproof is installed in the project, the command runs it by path
 (`node node_modules/wolfproof/bin/validate.mjs . --json`, never `npx`); otherwise it reviews without
-scanner evidence and says so at the top.
+scanner evidence and says so at the top. `/wolfproof-review --all` audits the whole repository
+instead: every finding in scope, no base branch, and one report in the chat from
+`agents/wolfproof-auditor.md`. It is local only; the workflow reviews pull requests.
 
 ## Security
 
