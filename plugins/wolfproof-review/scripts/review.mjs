@@ -26,7 +26,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { sortFindings, renderSummary, buildPrompt, offDiff, parseDiff, changedFromPatches, diffDisagreement, localDirName, STAMP, wolfproofCommand, reviewOutcome, finalStatus, setupRoot } from "./lib.mjs";
+import { sortFindings, auditFindings, renderSummary, buildPrompt, buildAuditPrompt, offDiff, parseDiff, changedFromPatches, diffDisagreement, localDirName, STAMP, wolfproofCommand, reviewOutcome, finalStatus, setupRoot } from "./lib.mjs";
 import { installWolfproof, installedTags, missingTools } from "./setup.mjs";
 import { botReviewComments, postInlineComment, pullFiles, upsertSummary } from "./github.mjs";
 import { makeTools, runReview, logSafe } from "./agent.mjs";
@@ -34,6 +34,8 @@ import { adapter } from "./providers.mjs";
 
 const PLUGIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const LARGE_CHANGE = 1500;
+// Files in a repository past which the auditor is told where to start.
+const LARGE_REPO = 400;
 
 function opts(argv) {
   const o = { _: [] };
@@ -354,9 +356,71 @@ function setup() {
   );
 }
 
+// Runs wolfproof on the whole repository, wherever it is found, and writes its result into the
+// review's directory. Nothing found, or no result, leaves a note saying the review uses the rulebook alone.
+function scan(cwd, o, f) {
+  // A relative WOLFPROOF_BIN is from the directory the review was started in, not the repository's top.
+  const fsys = { exists: existsSync, isDir: (p) => statSync(p).isDirectory() };
+  const root = setupRoot(os.homedir());
+  const installed = { root, pinned: pinnedWolfproof().tag, installed: installedTags(root) };
+  const gate = o["no-scan"] ? null : wolfproofCommand(cwd, process.env, fsys, process.execPath, process.cwd(), installed);
+  if (gate?.warn) console.log(`note: ${gate.warn}`);
+  if (!gate) return { result: null, note: "Scan skipped (--no-scan).", via: "" };
+  if (gate.note) return { result: null, note: gate.note, via: "" };
+  // The gate runs the project's tests and builds, as it always does.
+  const r = spawnSync(gate.file, [...gate.args, ".", "--json"], { cwd, encoding: "utf8", maxBuffer: 256 * 1024 * 1024, timeout: 15 * 60 * 1000 });
+  if (r.stdout && r.stdout.trim().startsWith("{")) {
+    writeFileSync(f("result.json"), r.stdout);
+    return { result: f("result.json"), note: "", via: gate.via };
+  }
+  const why = r.error?.code === "ENOENT" ? "it was not found" : `exit ${r.status}${r.error ? `, ${r.error.code}` : ""}`;
+  return { result: null, note: `wolfproof, from ${gate.via}, did not produce a result (${why}), so there are no scanner findings; the review uses the rulebook alone.`, via: gate.via };
+}
+
+// /wolfproof-review --all: the whole repository at HEAD, uncommitted changes included, with every
+// finding in scope and a report in place of line comments. It is not a review of a change, so it
+// records nothing for the pull-request hook, and keeps its inputs apart from the review's.
+function audit(o, cwd) {
+  if (typeof o.all === "string" || o._.length > 1) {
+    console.error("wolfproof-review: --all audits the whole repository and takes no base branch");
+    process.exit(2);
+  }
+  const dir = path.join(os.tmpdir(), `${localDirName(cwd)}-audit`);
+  mkdirSync(dir, { recursive: true });
+  const f = (n) => path.join(dir, n);
+  const files = git(["ls-files", "-z"], cwd);
+  writeFileSync(f("files.txt"), pathLines(files).join("\n") + "\n");
+  const head = git(["rev-parse", "HEAD"], cwd).trim();
+  const s = scan(cwd, o, f);
+  const findings = auditFindings({ result: s.result ? readJson(s.result) : null, files: pathLines(files), root: cwd, meta: { head, scanNote: s.note, mode: "audit" } });
+  writeFileSync(f("findings.json"), JSON.stringify(findings, null, 2));
+  const maxFindings = Number(o["max-findings"]) > 0 ? Number(o["max-findings"]) : 30;
+  writeFileSync(
+    f("prompt.md"),
+    buildAuditPrompt(readFileSync(path.join(PLUGIN, "agents", "wolfproof-auditor.md"), "utf8"), {
+      codeDir: cwd,
+      head,
+      filesPath: f("files.txt"),
+      fileCount: findings.files,
+      findingsPath: f("findings.json"),
+      rulebookPath: path.join(PLUGIN, "rulebook", "checks.md"),
+      maxFindings,
+      scanNote: s.note,
+      largeRepo: LARGE_REPO,
+    })
+  );
+  if (s.via) console.log(`wolfproof: ${s.via}`);
+  if (s.note) console.log(s.note);
+  const c = findings.counts;
+  if (findings.scan.ran) console.log(`findings: ${c.blocking} blocking, ${c.advisory} advisory${c.ignored ? `, ${c.ignored} ignored` : ""}`);
+  console.log(`audit: the whole repository at ${head.slice(0, 7)} (${findings.files} files)`);
+  console.log(`instructions: ${f("prompt.md")}`);
+}
+
 function local(o) {
   if (o.setup !== undefined) return setup();
   const cwd = git(["rev-parse", "--show-toplevel"], process.cwd()).trim();
+  if (o.all !== undefined) return audit(o, cwd);
   const base = o._[1] || defaultBase(cwd);
   if (!base) {
     console.error("wolfproof-review: no base branch given and none found (tried origin/HEAD, main, master)");
@@ -372,29 +436,7 @@ function local(o) {
   writeFileSync(f("diff.patch"), localDiff(cwd, mergeBase));
   writeFileSync(f("files.txt"), git(["ls-files", "-z"], cwd));
 
-  let resultFile = null;
-  let scanNote = "";
-  let scannedWith = "";
-  // A relative WOLFPROOF_BIN is from the directory the review was started in, not the repository's top.
-  const fsys = { exists: existsSync, isDir: (p) => statSync(p).isDirectory() };
-  const root = setupRoot(os.homedir());
-  const installed = { root, pinned: pinnedWolfproof().tag, installed: installedTags(root) };
-  const gate = o["no-scan"] ? null : wolfproofCommand(cwd, process.env, fsys, process.execPath, process.cwd(), installed);
-  if (gate?.warn) console.log(`note: ${gate.warn}`);
-  if (!gate) scanNote = "Scan skipped (--no-scan).";
-  else if (gate.note) scanNote = gate.note;
-  else {
-    // The gate runs the project's tests and builds, as it always does.
-    scannedWith = gate.via;
-    const r = spawnSync(gate.file, [...gate.args, ".", "--json"], { cwd, encoding: "utf8", maxBuffer: 256 * 1024 * 1024, timeout: 15 * 60 * 1000 });
-    if (r.stdout && r.stdout.trim().startsWith("{")) {
-      writeFileSync(f("result.json"), r.stdout);
-      resultFile = f("result.json");
-    } else {
-      const why = r.error?.code === "ENOENT" ? "it was not found" : `exit ${r.status}${r.error ? `, ${r.error.code}` : ""}`;
-      scanNote = `wolfproof, from ${gate.via}, did not produce a result (${why}), so there are no scanner findings; the review uses the rulebook alone.`;
-    }
-  }
+  const { result: resultFile, note: scanNote, via: scannedWith } = scan(cwd, o, f);
   const head = git(["rev-parse", "HEAD"], cwd).trim();
   writeFileSync(f("meta.json"), JSON.stringify({ head, base, mergeBase, scanNote, mode: "local" }));
   // What the pull-request hook (pr-hook.mjs) checks: which commit was reviewed, against which base.
