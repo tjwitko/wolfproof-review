@@ -19,7 +19,7 @@
 // does not fail the step: the job summary still carries the text. `run` exits 1 when the review did
 // not finish, and so does `outcome` when --on-unfinished is fail.
 
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -358,7 +358,62 @@ function setup() {
 
 // Runs wolfproof on the whole repository, wherever it is found, and writes its result into the
 // review's directory. Nothing found, or no result, leaves a note saying the review uses the rulebook alone.
-function scan(cwd, o, f) {
+// Runs wolfproof in a process group of its own, and at the limit stops the group: wolfproof, and the
+// tests, builds and scanners it started. Stopping wolfproof alone left those running after the review
+// had given up on them, on a large repository for as long as a test suite or a build takes. SIGTERM
+// first, then SIGKILL for what is still there 5 seconds later. A process that makes its own session
+// (a container's daemon) is outside the group, and outside this.
+const KILL_GRACE_MS = 5000;
+const MAX_RESULT_BYTES = 256 * 1024 * 1024;
+function runGate(file, args, cwd, timeoutMs) {
+  return new Promise((resolve) => {
+    const group = process.platform !== "win32";
+    let child;
+    try {
+      child = spawn(file, args, { cwd, detached: group, stdio: ["ignore", "pipe", "ignore"] });
+    } catch (error) {
+      return resolve({ status: null, stdout: "", error });
+    }
+    const stop = (signal) => {
+      try {
+        if (group) process.kill(-child.pid, signal);
+        else child.kill(signal);
+      } catch {
+        /* already gone */
+      }
+    };
+    const chunks = [];
+    let size = 0;
+    let why = null;
+    let grace = null;
+    const end = (code) => {
+      if (why) return;
+      why = code;
+      stop("SIGTERM");
+      grace = setTimeout(() => stop("SIGKILL"), KILL_GRACE_MS);
+    };
+    const timer = setTimeout(() => end("ETIMEDOUT"), timeoutMs);
+    child.stdout.on("data", (c) => {
+      size += c.length;
+      if (size > MAX_RESULT_BYTES) end("ENOBUFS");
+      else chunks.push(c);
+    });
+    let settled = false;
+    const settle = (r) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(grace);
+      // Whatever of the group outlived wolfproof's own exit goes with it.
+      if (group && child.pid) stop("SIGKILL");
+      resolve(r);
+    };
+    child.on("error", (error) => settle({ status: null, stdout: "", error }));
+    child.on("close", (status, signal) => settle({ status, signal, stdout: Buffer.concat(chunks).toString("utf8"), error: why ? { code: why } : undefined }));
+  });
+}
+
+async function scan(cwd, o, f) {
   // A relative WOLFPROOF_BIN is from the directory the review was started in, not the repository's top.
   const fsys = { exists: existsSync, isDir: (p) => statSync(p).isDirectory() };
   const root = setupRoot(os.homedir());
@@ -373,9 +428,9 @@ function scan(cwd, o, f) {
     process.exit(2);
   }
   // The gate runs the project's tests and builds, as it always does.
-  const r = spawnSync(gate.file, [...gate.args, ".", "--json"], { cwd, encoding: "utf8", maxBuffer: 256 * 1024 * 1024, timeout: limit.ms });
-  // A result cut short by the limit is not a result, whatever it begins with.
-  if (r.error?.code !== "ETIMEDOUT" && r.stdout && r.stdout.trim().startsWith("{")) {
+  const r = await runGate(gate.file, [...gate.args, ".", "--json"], cwd, limit.ms);
+  // A result cut short is not a result, whatever it begins with.
+  if (!r.error && r.stdout && r.stdout.trim().startsWith("{")) {
     writeFileSync(f("result.json"), r.stdout);
     return { result: f("result.json"), note: "", via: gate.via };
   }
@@ -385,7 +440,7 @@ function scan(cwd, o, f) {
 // /wolfproof-review --all: the whole repository at HEAD, uncommitted changes included, with every
 // finding in scope and a report in place of line comments. It is not a review of a change, so it
 // records nothing for the pull-request hook, and keeps its inputs apart from the review's.
-function audit(o, cwd) {
+async function audit(o, cwd) {
   if (typeof o.all === "string" || o._.length > 1) {
     console.error("wolfproof-review: --all audits the whole repository and takes no base branch");
     process.exit(2);
@@ -396,7 +451,7 @@ function audit(o, cwd) {
   const files = git(["ls-files", "-z"], cwd);
   writeFileSync(f("files.txt"), pathLines(files).join("\n") + "\n");
   const head = git(["rev-parse", "HEAD"], cwd).trim();
-  const s = scan(cwd, o, f);
+  const s = await scan(cwd, o, f);
   const findings = auditFindings({ result: s.result ? readJson(s.result) : null, files: pathLines(files), root: cwd, meta: { head, scanNote: s.note, mode: "audit" } });
   writeFileSync(f("findings.json"), JSON.stringify(findings, null, 2));
   const maxFindings = Number(o["max-findings"]) > 0 ? Number(o["max-findings"]) : 30;
@@ -422,7 +477,7 @@ function audit(o, cwd) {
   console.log(`instructions: ${f("prompt.md")}`);
 }
 
-function local(o) {
+async function local(o) {
   if (o.setup !== undefined) return setup();
   const cwd = git(["rev-parse", "--show-toplevel"], process.cwd()).trim();
   if (o.all !== undefined) return audit(o, cwd);
@@ -441,7 +496,7 @@ function local(o) {
   writeFileSync(f("diff.patch"), localDiff(cwd, mergeBase));
   writeFileSync(f("files.txt"), git(["ls-files", "-z"], cwd));
 
-  const { result: resultFile, note: scanNote, via: scannedWith } = scan(cwd, o, f);
+  const { result: resultFile, note: scanNote, via: scannedWith } = await scan(cwd, o, f);
   const head = git(["rev-parse", "HEAD"], cwd).trim();
   writeFileSync(f("meta.json"), JSON.stringify({ head, base, mergeBase, scanNote, mode: "local" }));
   // What the pull-request hook (pr-hook.mjs) checks: which commit was reviewed, against which base.

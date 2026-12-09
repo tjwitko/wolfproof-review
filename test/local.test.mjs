@@ -82,6 +82,20 @@ console.log(JSON.stringify({ project, exitCode: 1, blocking: 1, incomplete: fals
 setTimeout(() => console.log(', "exitCode": 0, "blocking": 0, "incomplete": false, "couldNotRun": [], "reviewable": [], "findings": [], "advisories": []}'), Number(process.env.SLOW_GATE_MS));
 `
   );
+  // A stand-in that starts what wolfproof starts, a test run and a build, records their pids, and waits:
+  // one shares its stdout, one ignores SIGTERM.
+  const spawner = path.join(tools, "spawner.mjs");
+  writeFileSync(
+    spawner,
+    `import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+const a = spawn("sleep", ["120"], { stdio: ["ignore", "inherit", "ignore"] });
+const b = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: "ignore" });
+writeFileSync(process.env.PIDS_FILE, JSON.stringify([a.pid, b.pid]));
+process.stdout.write('{"project": "x"');
+setInterval(() => {}, 1000);
+`
+  );
   const run = (bin, cwd = work, extra = {}) => {
     // A home of its own: a copy /wolfproof-review --setup installed on this machine is not one of the cases.
     const env = { ...process.env, TMPDIR: tmp, HOME: home, ...extra };
@@ -97,7 +111,7 @@ setTimeout(() => console.log(', "exitCode": 0, "blocking": 0, "incomplete": fals
     const dirOf = /^instructions: (.*)$/m.exec(r.stdout)[1].replace(/\/prompt\.md$/, "");
     return { out: r.stdout, sorted: JSON.parse(readFileSync(path.join(dirOf, "sorted.json"), "utf8")) };
   };
-  return { dir, home, tools, gate, broken, slow, sub, run, review, done: () => rmSync(dir, { recursive: true, force: true }) };
+  return { dir, home, tools, gate, broken, slow, spawner, sub, run, review, done: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
 test("a local review runs the wolfproof WOLFPROOF_BIN names, and says when it could not", () => {
@@ -150,6 +164,37 @@ test("the scan runs for 45 minutes by default, WOLFPROOF_REVIEW_SCAN_TIMEOUT set
     assert.equal(bad.status, 2, bad.stdout + bad.stderr);
     assert.match(bad.stderr, /WOLFPROOF_REVIEW_SCAN_TIMEOUT is "45m"/);
   } finally {
+    s.done();
+  }
+});
+
+test("at the limit the review stops what wolfproof started, not only wolfproof", { skip: process.platform === "win32" }, () => {
+  const s = setup();
+  const pids = path.join(s.dir, "pids.json");
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  try {
+    const t0 = Date.now();
+    const cut = s.review(s.spawner, undefined, { WOLFPROOF_REVIEW_SCAN_TIMEOUT: "1", PIDS_FILE: pids });
+    const took = Date.now() - t0;
+    assert.match(cut.out, /did not finish within 1 second and was stopped/);
+    assert.ok(!cut.sorted.scan.ran);
+    // The one that ignores SIGTERM is killed after the grace period, and the review waits no longer.
+    assert.ok(took < 20_000, `${took} ms`);
+    const [shared, stubborn] = JSON.parse(readFileSync(pids, "utf8"));
+    assert.deepEqual([alive(shared), alive(stubborn)], [false, false]);
+  } finally {
+    try {
+      for (const pid of JSON.parse(readFileSync(pids, "utf8"))) if (alive(pid)) process.kill(pid, "SIGKILL");
+    } catch {
+      /* nothing was started */
+    }
     s.done();
   }
 });
