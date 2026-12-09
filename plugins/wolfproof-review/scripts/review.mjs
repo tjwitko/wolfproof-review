@@ -393,6 +393,19 @@ function runGate(file, args, cwd, timeoutMs) {
       grace = setTimeout(() => stop("SIGKILL"), KILL_GRACE_MS);
     };
     const timer = setTimeout(() => end("ETIMEDOUT"), timeoutMs);
+    // In a group of its own, wolfproof no longer gets the terminal's Ctrl-C, nor the signal that stops
+    // the review in the background. So the review passes it on: the group is killed and the review exits
+    // as that signal would have ended it. Any other exit while wolfproof runs kills the group too.
+    const SIGNALS = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };
+    const onSignal = (signal) => {
+      stop("SIGKILL");
+      process.exit(SIGNALS[signal]);
+    };
+    const onExit = () => stop("SIGKILL");
+    if (group) {
+      for (const signal of Object.keys(SIGNALS)) process.on(signal, onSignal);
+      process.on("exit", onExit);
+    }
     child.stdout.on("data", (c) => {
       size += c.length;
       if (size > MAX_RESULT_BYTES) end("ENOBUFS");
@@ -404,6 +417,8 @@ function runGate(file, args, cwd, timeoutMs) {
       settled = true;
       clearTimeout(timer);
       clearTimeout(grace);
+      for (const signal of Object.keys(SIGNALS)) process.off(signal, onSignal);
+      process.off("exit", onExit);
       // Whatever of the group outlived wolfproof's own exit goes with it.
       if (group && child.pid) stop("SIGKILL");
       resolve(r);
