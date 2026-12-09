@@ -248,7 +248,7 @@ Each case runs three times. Results vary between runs of the same model, so one 
   and the summary say the run stopped at its budget. The ten self-review runs of the redesign's pull
   request used 253,000 to 566,000, before caching.
 - Pinned: `actions/checkout` v7.0.1; `upload-artifact` v7.0.2; `download-artifact` v8.0.2;
-  `actions/setup-node` v7.1.0.
+  `actions/setup-node` v7.2.0.
 - Summary-only mode when there is no key, or the pull request comes from a fork.
 - The review writes `run.json`: outcome, model, turns, each tool call's name and result, comments
   posted and refused, tokens, and the provider's error if it failed. The summary shows the model and,
