@@ -1,8 +1,8 @@
 // The local review finds wolfproof in the project, or through WOLFPROOF_BIN.
 
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -196,6 +196,43 @@ test("at the limit the review stops what wolfproof started, not only wolfproof",
       /* nothing was started */
     }
     s.done();
+  }
+});
+
+test("a review stopped while wolfproof runs stops what wolfproof started", { skip: process.platform === "win32" }, async () => {
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]]) {
+    const s = setup();
+    const pids = path.join(s.dir, "pids.json");
+    try {
+      const env = { ...process.env, TMPDIR: path.join(s.dir, "tmp"), HOME: s.home, WOLFPROOF_BIN: s.spawner, PIDS_FILE: pids };
+      delete env.WOLFPROOF_REVIEW_SCAN_TIMEOUT;
+      const review = spawn(process.execPath, [REVIEW, "local", "main"], { cwd: path.join(s.dir, "work"), env, stdio: "ignore" });
+      const exited = new Promise((resolve) => review.on("exit", (c, sig) => resolve([c, sig])));
+      const t0 = Date.now();
+      while (!existsSync(pids) && Date.now() - t0 < 15_000) await new Promise((r) => setTimeout(r, 50));
+      assert.ok(existsSync(pids), "the stand-in did not start");
+      await new Promise((r) => setTimeout(r, 200));
+      review.kill(signal);
+      assert.deepEqual(await exited, [code, null], signal);
+      const started = JSON.parse(readFileSync(pids, "utf8"));
+      await new Promise((r) => setTimeout(r, 200));
+      assert.deepEqual(started.map(alive), [false, false], signal);
+    } finally {
+      try {
+        for (const pid of JSON.parse(readFileSync(pids, "utf8"))) if (alive(pid)) process.kill(pid, "SIGKILL");
+      } catch {
+        /* nothing was started */
+      }
+      s.done();
+    }
   }
 });
 
