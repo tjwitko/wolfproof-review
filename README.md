@@ -167,7 +167,8 @@ comments in the chat instead of posting them.
   scan deliberately.
 - **How long the scan may run.** wolfproof runs the project's tests and builds, so on a large
   repository the scan takes a while. A review stops it after 45 minutes, the time the scan job in CI
-  is given, and then reviews against the rulebook alone, saying the scan did not finish. Set
+  is given, with the tests, builds and scanners it started, and then reviews against the rulebook
+  alone, saying the scan did not finish. Set
   `WOLFPROOF_REVIEW_SCAN_TIMEOUT` to a number of seconds to allow longer, the same way as
   `WOLFPROOF_BIN`:
 
