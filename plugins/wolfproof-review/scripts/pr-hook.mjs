@@ -79,8 +79,8 @@ export function decide(input, { env = process.env, tmp = os.tmpdir() } = {}) {
   return (
     `Not opening the pull request yet: ${why}. Review it first: run the /wolfproof-review command` +
     ` with the argument ${target}, or prepare it directly with ` +
-    `\`node "${REVIEW}" local ${target}\` (Bash timeout 900000 ms; when wolfproof is installed it runs the ` +
-    `project's tests and build) and then read and follow the instructions file it names. Fix what the review ` +
+    `\`node "${REVIEW}" local ${target}\` (in the background, waiting for it to finish: when wolfproof is installed it ` +
+    `runs the project's tests and build, which can take up to 45 minutes) and then read and follow the instructions file it names. Fix what the review ` +
     `finds or tell the user about it, then run the same gh pr create command again. A new commit needs a new review.`
   );
 }
