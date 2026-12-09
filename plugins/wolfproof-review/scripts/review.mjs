@@ -26,7 +26,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { sortFindings, auditFindings, renderSummary, buildPrompt, buildAuditPrompt, offDiff, parseDiff, changedFromPatches, diffDisagreement, localDirName, STAMP, wolfproofCommand, reviewOutcome, finalStatus, setupRoot } from "./lib.mjs";
+import { sortFindings, auditFindings, renderSummary, buildPrompt, buildAuditPrompt, offDiff, parseDiff, changedFromPatches, diffDisagreement, localDirName, STAMP, wolfproofCommand, reviewOutcome, finalStatus, setupRoot, scanTimeout, scanNote } from "./lib.mjs";
 import { installWolfproof, installedTags, missingTools } from "./setup.mjs";
 import { botReviewComments, postInlineComment, pullFiles, upsertSummary } from "./github.mjs";
 import { makeTools, runReview, logSafe } from "./agent.mjs";
@@ -367,14 +367,19 @@ function scan(cwd, o, f) {
   if (gate?.warn) console.log(`note: ${gate.warn}`);
   if (!gate) return { result: null, note: "Scan skipped (--no-scan).", via: "" };
   if (gate.note) return { result: null, note: gate.note, via: "" };
+  const limit = scanTimeout(process.env);
+  if (limit.error) {
+    console.error(`wolfproof-review: ${limit.error}`);
+    process.exit(2);
+  }
   // The gate runs the project's tests and builds, as it always does.
-  const r = spawnSync(gate.file, [...gate.args, ".", "--json"], { cwd, encoding: "utf8", maxBuffer: 256 * 1024 * 1024, timeout: 15 * 60 * 1000 });
-  if (r.stdout && r.stdout.trim().startsWith("{")) {
+  const r = spawnSync(gate.file, [...gate.args, ".", "--json"], { cwd, encoding: "utf8", maxBuffer: 256 * 1024 * 1024, timeout: limit.ms });
+  // A result cut short by the limit is not a result, whatever it begins with.
+  if (r.error?.code !== "ETIMEDOUT" && r.stdout && r.stdout.trim().startsWith("{")) {
     writeFileSync(f("result.json"), r.stdout);
     return { result: f("result.json"), note: "", via: gate.via };
   }
-  const why = r.error?.code === "ENOENT" ? "it was not found" : `exit ${r.status}${r.error ? `, ${r.error.code}` : ""}`;
-  return { result: null, note: `wolfproof, from ${gate.via}, did not produce a result (${why}), so there are no scanner findings; the review uses the rulebook alone.`, via: gate.via };
+  return { result: null, note: scanNote(r, gate.via, limit.ms), via: gate.via };
 }
 
 // /wolfproof-review --all: the whole repository at HEAD, uncommitted changes included, with every

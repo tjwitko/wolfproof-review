@@ -4,9 +4,12 @@ argument-hint: "[base-branch] [--no-scan] | --all [--no-scan] | --setup"
 allowed-tools: ["Bash(node \"${CLAUDE_PLUGIN_ROOT}/scripts/review.mjs\" local:*)", "Read", "Grep", "Glob"]
 ---
 
-Prepare the review inputs by running this command, with a Bash timeout of 900000 ms. When wolfproof
-is installed in this project, WOLFPROOF_BIN names a copy, or `--setup` has installed one, the command
-runs it, and wolfproof runs the project's tests and builds, which can take several minutes:
+Prepare the review inputs by running this command in the background (`run_in_background`), and wait
+for it to finish before going on; do not run it again while it runs. When wolfproof is installed in
+this project, WOLFPROOF_BIN names a copy, or `--setup` has installed one, the command runs it, and
+wolfproof runs the project's tests and builds. On a large repository that takes longer than a
+foreground command is allowed: the command stops wolfproof after 45 minutes, or after
+WOLFPROOF_REVIEW_SCAN_TIMEOUT seconds when that is set.
 
 ```bash
 node "${CLAUDE_PLUGIN_ROOT}/scripts/review.mjs" local $ARGUMENTS

@@ -165,6 +165,18 @@ comments in the chat instead of posting them.
   - **the copy `--setup` installed.**
 - **Without wolfproof,** it reviews against the rulebook alone and says so. Add `--no-scan` to skip the
   scan deliberately.
+- **How long the scan may run.** wolfproof runs the project's tests and builds, so on a large
+  repository the scan takes a while. A review stops it after 45 minutes, the time the scan job in CI
+  is given, and then reviews against the rulebook alone, saying the scan did not finish. Set
+  `WOLFPROOF_REVIEW_SCAN_TIMEOUT` to a number of seconds to allow longer, the same way as
+  `WOLFPROOF_BIN`:
+
+  ```json
+  { "env": { "WOLFPROOF_REVIEW_SCAN_TIMEOUT": "5400" } }
+  ```
+
+  A value that is not a whole number of seconds stops the review with an error. The command runs the
+  review in the background, so a long scan is not cut short by Claude Code's limit on a command.
 
 ### Audit the whole repository
 

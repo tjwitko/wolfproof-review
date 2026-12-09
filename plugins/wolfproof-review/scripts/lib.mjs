@@ -737,6 +737,36 @@ export function pickSetupCopy(installed, pinned) {
  * @returns {{file: string, args: string[], via: string, warn?: string} | {note: string}}
  *   `file` and `args` for spawnSync, with "." and "--json" still to add; or why it does not run.
  */
+/** How long a review lets wolfproof run before it stops it: WOLFPROOF_REVIEW_SCAN_TIMEOUT, in whole
+ * seconds, else 45 minutes, the time the scan job in CI is given. The scan runs the project's tests
+ * and builds, and a large repository took more than the 15 minutes this once was, with no way to
+ * raise it. A value that is not a whole number of seconds is an error, not the default: a typo would
+ * otherwise put back the limit it was set to raise. */
+export const SCAN_TIMEOUT_DEFAULT_S = 45 * 60;
+export function scanTimeout(env) {
+  const raw = env.WOLFPROOF_REVIEW_SCAN_TIMEOUT;
+  if (raw === undefined || raw === "") return { ms: SCAN_TIMEOUT_DEFAULT_S * 1000 };
+  const s = String(raw).trim();
+  if (!/^[1-9]\d{0,5}$/.test(s)) return { error: `WOLFPROOF_REVIEW_SCAN_TIMEOUT is ${JSON.stringify(String(raw))}; it is how long the scan may run, in whole seconds from 1 to 999999` };
+  return { ms: Number(s) * 1000 };
+}
+
+/** Minutes or seconds, as a person reads a limit. */
+function span(ms) {
+  const s = Math.round(ms / 1000);
+  return s % 60 === 0 ? `${s / 60} minute${s === 60 ? "" : "s"}` : `${s} second${s === 1 ? "" : "s"}`;
+}
+
+/** Why wolfproof gave the review no result, from what spawnSync returned. */
+export function scanNote(r, via, timeoutMs) {
+  const head = `wolfproof, from ${via},`;
+  const tail = "so there are no scanner findings; the review uses the rulebook alone.";
+  if (r.error?.code === "ENOENT") return `${head} did not produce a result (it was not found), ${tail}`;
+  if (r.error?.code === "ETIMEDOUT")
+    return `${head} did not finish within ${span(timeoutMs)} and was stopped, ${tail} Set WOLFPROOF_REVIEW_SCAN_TIMEOUT to a longer time, in seconds, to let it finish.`;
+  return `${head} did not produce a result (exit ${r.status}${r.error ? `, ${r.error.code}` : ""}), ${tail}`;
+}
+
 export function wolfproofCommand(root, env, fs, node = process.execPath, cwd = process.cwd(), setup = null) {
   const sep = /[\\/]/;
   const own = `${root}/node_modules/wolfproof/bin/validate.mjs`;

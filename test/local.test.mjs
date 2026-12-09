@@ -8,7 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { wolfproofCommand, pickSetupCopy, setupRoot } from "../plugins/wolfproof-review/scripts/lib.mjs";
+import { wolfproofCommand, pickSetupCopy, setupRoot, scanTimeout, scanNote, SCAN_TIMEOUT_DEFAULT_S } from "../plugins/wolfproof-review/scripts/lib.mjs";
 import { installWolfproof, installedTags, missingTools, guardPackages, DONE } from "../plugins/wolfproof-review/scripts/setup.mjs";
 
 const REVIEW = fileURLToPath(new URL("../plugins/wolfproof-review/scripts/review.mjs", import.meta.url));
@@ -74,17 +74,30 @@ console.log(JSON.stringify({ project, exitCode: 1, blocking: 1, incomplete: fals
   const broken = path.join(tools, "broken.mjs");
   writeFileSync(broken, "process.stderr.write('boom'); process.exit(3);\n");
   chmodSync(gate, 0o755);
-  const review = (bin, cwd = work) => {
+  // A stand-in that begins its JSON, then takes as long as SLOW_GATE_MS says before finishing it.
+  const slow = path.join(tools, "slow.mjs");
+  writeFileSync(
+    slow,
+    `process.stdout.write('{"project": ' + JSON.stringify(process.cwd()));
+setTimeout(() => console.log(', "exitCode": 0, "blocking": 0, "incomplete": false, "couldNotRun": [], "reviewable": [], "findings": [], "advisories": []}'), Number(process.env.SLOW_GATE_MS));
+`
+  );
+  const run = (bin, cwd = work, extra = {}) => {
     // A home of its own: a copy /wolfproof-review --setup installed on this machine is not one of the cases.
-    const env = { ...process.env, TMPDIR: tmp, HOME: home };
+    const env = { ...process.env, TMPDIR: tmp, HOME: home, ...extra };
     delete env.WOLFPROOF_BIN;
+    delete env.WOLFPROOF_REVIEW_SCAN_TIMEOUT;
+    Object.assign(env, extra);
     if (bin !== undefined) env.WOLFPROOF_BIN = bin;
-    const r = spawnSync(process.execPath, [REVIEW, "local", "main"], { cwd, encoding: "utf8", env });
+    return spawnSync(process.execPath, [REVIEW, "local", "main"], { cwd, encoding: "utf8", env });
+  };
+  const review = (bin, cwd = work, extra = {}) => {
+    const r = run(bin, cwd, extra);
     assert.equal(r.status, 0, r.stderr);
     const dirOf = /^instructions: (.*)$/m.exec(r.stdout)[1].replace(/\/prompt\.md$/, "");
     return { out: r.stdout, sorted: JSON.parse(readFileSync(path.join(dirOf, "sorted.json"), "utf8")) };
   };
-  return { dir, home, tools, gate, broken, sub, review, done: () => rmSync(dir, { recursive: true, force: true }) };
+  return { dir, home, tools, gate, broken, slow, sub, run, review, done: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
 test("a local review runs the wolfproof WOLFPROOF_BIN names, and says when it could not", () => {
@@ -104,6 +117,38 @@ test("a local review runs the wolfproof WOLFPROOF_BIN names, and says when it co
 
     assert.match(s.review("wolfproof-not-on-this-path").out, /wolfproof, from WOLFPROOF_BIN \(wolfproof-not-on-this-path on PATH\), did not produce a result \(it was not found\)/);
     assert.match(s.review(s.broken).out, /did not produce a result \(exit 3\)/);
+  } finally {
+    s.done();
+  }
+});
+
+test("the scan runs for 45 minutes by default, WOLFPROOF_REVIEW_SCAN_TIMEOUT sets it in seconds, and running out says so", () => {
+  assert.equal(SCAN_TIMEOUT_DEFAULT_S, 2700);
+  assert.deepEqual(scanTimeout({}), { ms: 2_700_000 });
+  assert.deepEqual(scanTimeout({ WOLFPROOF_REVIEW_SCAN_TIMEOUT: "" }), { ms: 2_700_000 });
+  assert.deepEqual(scanTimeout({ WOLFPROOF_REVIEW_SCAN_TIMEOUT: "5400" }), { ms: 5_400_000 });
+  assert.deepEqual(scanTimeout({ WOLFPROOF_REVIEW_SCAN_TIMEOUT: " 90 " }), { ms: 90_000 });
+  for (const bad of ["0", "-1", "1.5", "90s", "45m", "1e3", "0x10", "1000000", "abc"]) {
+    assert.match(scanTimeout({ WOLFPROOF_REVIEW_SCAN_TIMEOUT: bad }).error, /^WOLFPROOF_REVIEW_SCAN_TIMEOUT is ".*"; it is how long the scan may run, in whole seconds/, bad);
+  }
+  assert.match(scanNote({ error: { code: "ETIMEDOUT" }, status: null }, "x", 2_700_000), /did not finish within 45 minutes and was stopped, .* Set WOLFPROOF_REVIEW_SCAN_TIMEOUT/);
+  assert.match(scanNote({ error: { code: "ETIMEDOUT" }, status: null }, "x", 90_000), /within 90 seconds/);
+  assert.match(scanNote({ error: { code: "ETIMEDOUT" }, status: null }, "x", 60_000), /within 1 minute and/);
+
+  const s = setup();
+  try {
+    // Stopped: the half-written result is not read as one, and the note names the limit and the setting.
+    const cut = s.review(s.slow, undefined, { WOLFPROOF_REVIEW_SCAN_TIMEOUT: "1", SLOW_GATE_MS: "20000" });
+    assert.match(cut.out, /did not finish within 1 second and was stopped, so there are no scanner findings; the review uses the rulebook alone\. Set WOLFPROOF_REVIEW_SCAN_TIMEOUT to a longer time/);
+    assert.ok(!cut.sorted.scan.ran);
+    // Given the time, the same stand-in finishes and its result is read.
+    const done = s.review(s.slow, undefined, { WOLFPROOF_REVIEW_SCAN_TIMEOUT: "60", SLOW_GATE_MS: "1500" });
+    assert.doesNotMatch(done.out, /did not finish|no scanner findings/);
+    assert.ok(done.sorted.scan.ran);
+    // A value that is not seconds stops the review, rather than putting back a limit it was set to raise.
+    const bad = s.run(s.gate, undefined, { WOLFPROOF_REVIEW_SCAN_TIMEOUT: "45m" });
+    assert.equal(bad.status, 2, bad.stdout + bad.stderr);
+    assert.match(bad.stderr, /WOLFPROOF_REVIEW_SCAN_TIMEOUT is "45m"/);
   } finally {
     s.done();
   }
