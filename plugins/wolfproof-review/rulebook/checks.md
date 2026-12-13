@@ -148,7 +148,13 @@ and the end of its call, never from the line after it. A comment or a regular ex
 route's or a `.use`'s arguments is stepped over, so a quote in one opens nothing. In JavaScript and
 TypeScript a comment is not code wherever it starts on its line: `setupRoutes(); // app.use(requireAuth)`
 registers nothing, and nor does a `.use` in a block comment opened after code, while a `//` in a
-string, a regular expression or a template opens no comment.
+string, a regular expression or a template opens no comment. An inline function among a route's arguments
+(`(req, res) => {...}`, `async function (req, res) {...}`, one passed through `asyncHandler(...)`) is
+its handler or a middleware written in place, so its body is not read for a name: it is judged by the
+[rule for checks inside the handler](#authentication-checked-inside-the-handler). The value of a
+Fastify `preHandler`, `onRequest` or `preValidation` option is the route's hook, and is read as one.
+A middleware written in place as a conditional expression (`(req, res, next) => req.isAuthenticated()
+? next() : res.sendStatus(401)`) is not read as a check, and its route is reported open.
 
 A Fastify route loaded by `@fastify/autoload` with `autoHooks: true` counts as protected by an
 `onRequest`, `preParsing`, `preValidation` or `preHandler` hook in the `autohooks` file of its
@@ -343,6 +349,16 @@ the package imported as `pkg`. A method value (`svc.handle`, `s.handleX`) is the
 the receiver is made or declared as (`new Svc()`; `&T{}`, `NewT()`, `var s T`, a parameter `s *T`),
 else the one method of that name in the file, then in what it imports, then in the project; where two
 match, neither is read. A name imported from a package, or not resolved, has no body to read.
+
+A JavaScript handler also counts when it reads a credential header (`req.headers.authorization`,
+`req.get('x-api-key')`) and refuses with 401, 403 or a throw. A header named by a constant that the
+file holding the handler declares as a string (`req.get(API_KEY_HEADER)` with
+`const API_KEY_HEADER = "x-api-key"`; one the file imports is not read) counts only when the refusal
+is a 401 or 403 given as the status, or an error named for one (`UnauthorizedError`), in an `if`
+whose condition uses the value read, or a variable it was assigned to or
+computed into (`if (key !== process.env.API_KEY) return res.status(401).end()`): the value used as a
+lookup key, with a `throw` for a cache miss further down, is not a check, and nor is a branch that
+only logs or counts the word (`log.warn('unauthorized')`).
 
 Each route credited this way is listed in an advisory for a person to confirm, since crediting a
 check that is not one is the way this can be wrong in the dangerous direction. Not read: a check in a
@@ -1055,11 +1071,32 @@ Listed so that a clean verdict is read for what it is.
   assumes a function's result carries its arguments' taint, so a helper that builds a query with
   bindings from a value, or an Arel predicate, can be summarised as a sink.
 - **Other classes of injection.** Shell, SQL, evaluators, SSRF and path traversal are covered, and
-  an XML parser configured to resolve external entities is an advisory. Cross-site scripting is not:
-  templates escape by default, so what is worth checking is the escape hatches (`|safe`, `Markup()`,
+  an XML parser configured to resolve external entities is an advisory. The evaluators include the
+  loaders that run what they load (`pickle.loads`, `yaml.load`, Ruby's `Marshal.load` and
+  `YAML.load`, PHP's `unserialize`, Kotlin's `ObjectInputStream`), and the calls that choose a
+  method or class by name in Ruby (`send`, `public_send`, `Object.const_get`, `constantize`), C#
+  (`Type.GetType`) and PHP (`call_user_func`). Cross-site scripting is not covered: templates escape
+  by default, so what is worth checking is the escape hatches (`|safe`, `Markup()`,
   `dangerouslySetInnerHTML`, `html_safe`), and that is not written yet. Neither is server-side
-  template injection, LDAP injection, open redirect or insecure deserialization.
-  [CodeQL](#codeql-opt-in)'s code-scanning suites have queries for each.
+  template injection, LDAP injection, open redirect, deserialization by other loaders, or:
+  - unsafe reflection beyond those calls: a method, class or module chosen by request data, such as
+    Python's `getattr` or `importlib`, Java's `Class.forName` or JavaScript's `require(x)`;
+  - mass assignment: a request body bound wholesale into a model, so a caller sets fields such as
+    `role`;
+  - NoSQL injection: request data used as a MongoDB query or operator;
+  - prototype pollution, in JavaScript: a request object deep-merged into a plain object;
+  - header and CRLF injection: request data in a response header, a redirect's `Location` or a mail
+    header;
+  - log injection: request data written unescaped to a log line;
+  - XPath injection;
+  - a regular expression built from request data: regex injection, and ReDoS.
+
+  [CodeQL](#codeql-opt-in)'s code-scanning suites, the ones that check runs, have queries for each
+  of the first five, and for some of the rest: unsafe reflection in JavaScript; mass assignment in
+  Ruby; NoSQL injection in JavaScript and Python; prototype pollution in JavaScript; response
+  splitting in Java and Python; log forging in C#; XPath injection in JavaScript, Python, Java, C#
+  and Go; regex injection in JavaScript, Python, Ruby, Java, C#, Rust and Swift, and ReDoS in the
+  same but Rust.
 - **Memory safety in C and C++.** Beyond `gets()`, buffer overflows, use-after-free and integer
   overflow are not checked: the patterns that find them flag most C code, and a check that blocks most
   projects gets switched off. A sanitiser build (`-fsanitize=address`) and a fuzzer find them better.
