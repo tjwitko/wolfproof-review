@@ -144,7 +144,11 @@ instance, before it: in the route's own file, or in the file that creates the in
 are not followed, so a `.use` on the instance a plugin is registered on does not count for the
 plugin's routes. A `.use` on any other app, object or instance counts for none of these routes. A
 route's own middleware is read between its path
-and the end of its call, never from the line after it. A comment or a regular expression in a
+and the end of its call, never from the line after it. In Express's chained form,
+`router.route(path).get(...).post(...)`, each method's call is read to its own closing parenthesis,
+whatever its arguments hold, and each method is judged by what its own call names; `.head` and
+`.options` are methods there as `.get` is. A call that never closes is judged from its first lines
+and ends the chain. A comment or a regular expression in a
 route's or a `.use`'s arguments is stepped over, so a quote in one opens nothing. In JavaScript and
 TypeScript a comment is not code wherever it starts on its line: `setupRoutes(); // app.use(requireAuth)`
 registers nothing, and nor does a `.use` in a block comment opened after code, while a `//` in a
@@ -153,8 +157,35 @@ string, a regular expression or a template opens no comment. An inline function 
 its handler or a middleware written in place, so its body is not read for a name: it is judged by the
 [rule for checks inside the handler](#authentication-checked-inside-the-handler). The value of a
 Fastify `preHandler`, `onRequest` or `preValidation` option is the route's hook, and is read as one.
+A route's arguments run in the order written, so they are read up to the first inline function that
+cannot pass the request on: one that uses no parameter from the third on and does not call its
+second. Where the second of two parameters is the next step, as in Koa and Hono, handing it to
+something passes the request on as well. In Express it is the response, so
+`(req, res) => controller.remove(req, res)` is a handler that ends the request. Which of the two
+holds is taken from the framework the file names, or else the project's; where that does not settle
+it, a second parameter named `res`, `resp`, `response` or `reply` is a response. A middleware named
+after such a function never runs, and nor does a check written in a function after it, so neither
+counts. This is read for a function that is itself an argument of the route, or an element of an
+array that is. One handed to a wrapper (`asyncHandler(async (req, res) => {...})`) counts when it
+also ends the response through its second parameter (`res.json(...)`, `res.sendStatus(...)`), or
+hands a second parameter of one of those names on. A function of four parameters is an
+Express error handler, which a request that has not failed skips, and a function among another
+middleware's options (`rateLimit({ handler: ... })`) is not the route's: neither ends what is read.
+The keys of Fastify's `route({...})` are in no order, so all of them are read. A word in a string
+or a regular expression names no middleware: `cors({ origin: 'requireAuth' })` protects nothing, and
+nor does a Fastify `url: '/auth/reset'` or a `matches(/^bearer /)`.
 A middleware written in place as a conditional expression (`(req, res, next) => req.isAuthenticated()
 ? next() : res.sendStatus(401)`) is not read as a check, and its route is reported open.
+
+In Go, a route's own middleware is read from its registration call: the arguments after its path, as
+far as the call's closing parenthesis, over as many lines as the call takes
+(`http.Handle("/x", requireAuth(h))`, gin's `r.GET("/x", AuthRequired(), h)`, echo's
+`e.GET("/x", h, requireAuth)`). Nothing after the call is the route's: not the next route's
+middleware, not a handler declared below it. Comments and the contents of strings are not read, so
+`withLog("requireAuth", h)` names no middleware, and the body of a `func` literal
+passed as the handler is judged by the [rule for checks inside the handler](#authentication-checked-inside-the-handler),
+not read for a name. A group's middleware written after the group's routes
+(`m.Group("/x", func() {...}, reqToken())`) is not read.
 
 A Fastify route loaded by `@fastify/autoload` with `autoHooks: true` counts as protected by an
 `onRequest`, `preParsing`, `preValidation` or `preHandler` hook in the `autohooks` file of its
@@ -359,6 +390,31 @@ whose condition uses the value read, or a variable it was assigned to or
 computed into (`if (key !== process.env.API_KEY) return res.status(401).end()`): the value used as a
 lookup key, with a `throw` for a cache miss further down, is not a check, and nor is a branch that
 only logs or counts the word (`log.warn('unauthorized')`).
+
+A header is a credential header by the words of its name, split at `-`, `_`, `.` and capitals,
+an acronym ending before the next word's capital (`X-SSOToken` reads `x`, `sso`, `token`): one
+of them is `authorization`, `auth`, `key`, `token` or `secret`, alone, plural, numbered or run
+together after a word such as `api`, `access`, `oauth` or `sso` (`x-api-key`, `XApiKey`,
+`x-apikey`, `x-auth-token`, `x-access-token`, `x-oauthtoken`). A credential word inside a longer
+word does not count: `x-author`, `x-tokenizer` and `x-monkey` name no credential. Nor does one run
+together after a word that is not such a prefix, or a name in capitals with nothing to split it at,
+which is one word: `x-licensekey` and `XAPIKEY` name no credential in JavaScript or in Go
+(`X-API-KEY` does). Node gives header names in lower case, so this is the form a JavaScript handler
+usually reads: `req.headers['x-ssotoken']` counts. A CSRF token's header never counts, in any
+spelling (`x-csrf-token`, `X-CSRFToken`, `x-xsrftoken`, a FastAPI `csrf_token`): it proves the
+request came from the site's own page, not who sent it. The same holds for a header named in
+place and one named by a constant, and a header read as a property counts when the property is
+the whole name (`req.headers.authorization`, `req.headers.apiKey`, not
+`req.headers.authorizationHint`). A Go handler's `r.Header.Get(...)`, or gin's `c.GetHeader(...)`,
+is read by the same rule, with `signature` as a credential word too, and the handler must refuse:
+`http.StatusUnauthorized` or `http.StatusForbidden`, `WriteHeader(401)`, gin's
+`c.AbortWithStatus(401)`, `AbortWithStatusJSON` or `AbortWithError`, or a 401 or 403 written with
+`c.JSON`, `c.String` or `c.Status` and `c.Abort()` in the same block, not one in a branch and the
+other in another. A refusal is read as code: one named only in a string or a comment
+(`log.Print("http.StatusUnauthorized")`) refuses nothing, and a header read or a signature check
+only in a comment reads nothing. A `func` literal passed as a gin handler or middleware is read
+this way too. A FastAPI `Header()` parameter is read by the same rule, and its
+words are `authorization`, `api_key`, `token`, `secret` and `credential`.
 
 Each route credited this way is listed in an advisory for a person to confirm, since crediting a
 check that is not one is the way this can be wrong in the dangerous direction. Not read: a check in a
