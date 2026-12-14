@@ -133,9 +133,11 @@ file and reports what it tells an agent to do.
   caught 10 and flagged 9. One run each, with Claude Sonnet 5.5.
 - **What was not read is said.** The summary has a line for every directory. "Not fully checked"
   names what the model did not read: a failed model call, a file too large to read whole, a link
-  (never followed), a dependency folder such as `node_modules/`, or a file SkillSpector left out of
-  scope. A directory whose only gaps are paths the skill names but does not contain says that the
-  model read every file and lists the paths.
+  (never followed), a dependency folder such as `node_modules/`, an archive or executable, or a file
+  SkillSpector left out of scope. A font, image, audio or video file is listed as binary media, not
+  read by the model, when its leading bytes are the format its name says; a `.woff2` that is really a
+  zip is "not fully checked". A directory whose only gaps are those, or paths the skill names but
+  does not contain, says the model read every other file in full and lists them.
 - **It needs the `anthropic` provider with no `base-url`**, and uses the same key and `model`. With
   another provider, a gateway, no key or a fork, the summary says the agent files were not checked
   and names them.

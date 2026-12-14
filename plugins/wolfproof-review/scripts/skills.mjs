@@ -15,7 +15,7 @@
 // record are checked here instead: a file whose path has a segment starting with "." is never sent
 // to its model, and its scope exclusions (a skipped directory, a link) leave its completeness at 100%.
 
-import { copyFileSync, lstatSync, mkdirSync, readdirSync, readlinkSync, symlinkSync } from "node:fs";
+import { closeSync, copyFileSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, readlinkSync, symlinkSync } from "node:fs";
 import path from "node:path";
 
 import { code, onChangedLine, unquote } from "./lib.mjs";
@@ -221,6 +221,23 @@ export function stageUnit(repoDir, unit, dest) {
 
 // ---- Reading one report -------------------------------------------------------------------------
 
+/** The first bytes of a regular file under `dir`, never through a link; null when there is none. */
+export function headIn(dir, rel, n = 16) {
+  try {
+    const p = path.join(dir, rel);
+    if (!lstatSync(p).isFile()) return null;
+    const fd = openSync(p, "r");
+    try {
+      const b = Buffer.alloc(n);
+      return b.subarray(0, readSync(fd, b, 0, n, 0));
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+
 // Partials that are about what a file names or what the static parser resolved, not about what the
 // model was given: a path a skill names that is not in it, a reference list cut at its limit, an
 // expression the static parser could not bound. The semantic stage still reads such a file in full.
@@ -236,17 +253,49 @@ const clip = (s, n) => {
   return t.length > n ? t.slice(0, n - 1) + "…" : t;
 };
 
+// Image, font, audio and video files a model has no use reading, by the leading bytes each format
+// starts with. A file counts as media only when its bytes are what its name says.
+const at = (b, off, bytes) => bytes.every((x, i) => b[off + i] === (typeof x === "string" ? x.charCodeAt(0) : x));
+const ascii = (s) => [...s];
+const MEDIA = {
+  woff: (b) => at(b, 0, ascii("wOFF")),
+  woff2: (b) => at(b, 0, ascii("wOF2")),
+  ttf: (b) => at(b, 0, [0, 1, 0, 0]) || at(b, 0, ascii("true")),
+  otf: (b) => at(b, 0, ascii("OTTO")),
+  png: (b) => at(b, 0, [0x89, ..."PNG", 0x0d, 0x0a, 0x1a, 0x0a]),
+  jpg: (b) => at(b, 0, [0xff, 0xd8, 0xff]),
+  jpeg: (b) => at(b, 0, [0xff, 0xd8, 0xff]),
+  gif: (b) => at(b, 0, ascii("GIF87a")) || at(b, 0, ascii("GIF89a")),
+  webp: (b) => at(b, 0, ascii("RIFF")) && at(b, 8, ascii("WEBP")),
+  ico: (b) => at(b, 0, [0, 0, 1, 0]),
+  mp3: (b) => at(b, 0, ascii("ID3")) || (b[0] === 0xff && (b[1] & 0xe0) === 0xe0),
+  wav: (b) => at(b, 0, ascii("RIFF")) && at(b, 8, ascii("WAVE")),
+  ogg: (b) => at(b, 0, ascii("OggS")),
+  mp4: (b) => at(b, 4, ascii("ftyp")),
+  webm: (b) => at(b, 0, [0x1a, 0x45, 0xdf, 0xa3]),
+};
+
+/** "media" when the bytes are the format the name says; else "mismatch" (a media name) or "other". */
+export function mediaKind(name, head) {
+  const ext = lower(name).split(".").pop();
+  if (!Object.hasOwn(MEDIA, ext)) return "other";
+  return head && head.length >= 4 && MEDIA[ext](head) ? "media" : "mismatch";
+}
+
 /**
  * What one SkillSpector report says about one unit.
  * @param {object|null} report SkillSpector's JSON report, or null when there is none
- * @param {{unit: {root: string}, staged?: ReturnType<typeof stageUnit>, error?: string}} ctx
- * @returns {{status: "checked"|"partial"|"unchecked", findings: Array<object>, notChecked: string[], unresolved: string[]}}
+ * @param {{unit: {root: string}, staged?: ReturnType<typeof stageUnit>, error?: string, head?: (p: string) => Buffer|null}} ctx
+ *   head: the first bytes of a file in the scanned copy, by its path there, or null when unreadable
+ * @returns {{status: "checked"|"partial"|"unchecked", findings: Array<object>, notChecked: string[], unresolved: string[], media: string[]}}
  *   unchecked: the model's check did not cover everything (notChecked says what); partial: it read
- *   every file, and SkillSpector could not resolve what unresolved lists; checked: neither.
+ *   every other file in full, and left out only binary media (media) or could not resolve what a
+ *   file names (unresolved); checked: neither.
  */
-export function readReport(report, { unit, staged, error }) {
+export function readReport(report, { unit, staged, error, head = () => null }) {
   const notChecked = [];
   const unresolved = [];
+  const media = [];
   const findings = [];
   const renames = staged?.renames || new Map();
   const real = (f) => join(unit.root, renames.get(f) ?? f);
@@ -260,10 +309,10 @@ export function readReport(report, { unit, staged, error }) {
     for (const n of staged.nested) notChecked.push(`${code(join(unit.root, n))} is a skill of its own, scanned only when this change touches it`);
     if (staged.tooLarge) notChecked.push(`the directory is over ${MAX_UNIT_BYTES / 1024 / 1024} MB, so it was not scanned`);
   }
-  if (staged?.tooLarge) return { status: "unchecked", findings, notChecked, unresolved };
+  if (staged?.tooLarge) return { status: "unchecked", findings, notChecked, unresolved, media };
   if (error || !report || typeof report !== "object") {
     notChecked.unshift(error ? clip(error, 300) : "SkillSpector wrote no report");
-    return { status: "unchecked", findings, notChecked, unresolved };
+    return { status: "unchecked", findings, notChecked, unresolved, media };
   }
   const meta = report.metadata || {};
   const ac = report.analysis_completeness || {};
@@ -282,6 +331,19 @@ export function readReport(report, { unit, staged, error }) {
   if (Number(ac.entirely_uninspected_files) > 0) notChecked.push(`${ac.entirely_uninspected_files} file(s) were not inspected at all`);
   for (const e of Array.isArray(ac.scope_exclusions) ? ac.scope_exclusions : []) {
     const p = String(e.path || "?");
+    if (e.reason_code === "binary_content") {
+      // An archive, an executable, a PDF or an unknown format can carry what a skill tells the agent
+      // to unpack or run; a font or an image cannot. The bytes decide, not the name.
+      const kind = mediaKind(p, head(p));
+      if (kind === "media") {
+        media.push(code(real(p)));
+        continue;
+      }
+      if (kind === "mismatch") {
+        notChecked.push(`${code(real(p))} is named as .${lower(p).split(".").pop()} media, but its bytes are not that format, and the model did not read it`);
+        continue;
+      }
+    }
     notChecked.push(`${code(real(p.replace(/\/$/, "")) + (p.endsWith("/") ? "/" : ""))} is outside SkillSpector's scope (${clip(e.reason_code, 60)})`);
   }
   // A path SKILL.md names that the copy renamed is there, under its new name.
@@ -314,8 +376,8 @@ export function readReport(report, { unit, staged, error }) {
   // An incomplete scan with no exception recorded at all has left out something it does not name.
   const exceptions = Array.isArray(ac.ledger_exceptions) ? ac.ledger_exceptions.length : 0;
   if (ac.is_complete === false && !notChecked.length && !exceptions) notChecked.push("SkillSpector reports the scan incomplete, without saying where");
-  const status = notChecked.length ? "unchecked" : unresolved.length ? "partial" : "checked";
-  return { status, findings, notChecked, unresolved };
+  const status = notChecked.length ? "unchecked" : unresolved.length || media.length ? "partial" : "checked";
+  return { status, findings, notChecked, unresolved, media };
 }
 
 // ---- What the pull request is told -------------------------------------------------------------
@@ -338,6 +400,7 @@ export function validResult(r) {
       status: ["checked", "partial", "unchecked"].includes(u.status) ? u.status : "unchecked",
       notChecked: strs(u.notChecked, 400),
       unresolved: strs(u.unresolved, 400),
+      media: strs(u.media, 400),
       findings: (Array.isArray(u.findings) ? u.findings : [])
         .filter((f) => f && typeof f === "object" && SEMANTIC.test(String(f.id)) && REPORTED.has(f.severity) && typeof f.path === "string")
         .slice(0, 50)
@@ -425,8 +488,11 @@ export function renderSkills(plan, result, { status, inline = new Set() } = {}) 
       const list = r.notChecked.slice(0, 8).join("; ") + (r.notChecked.length > 8 ? `; and ${r.notChecked.length - 8} more` : "");
       line += ` **Not fully checked:** the model's check did not cover all of it: ${list}. Review that by hand.`;
     } else if (r.status === "partial") {
-      const list = r.unresolved.slice(0, 6).join(", ") + (r.unresolved.length > 6 ? `, and ${r.unresolved.length - 6} more` : "");
-      line += ` The model read every file in full; SkillSpector could not resolve ${list}.`;
+      const some = (l, n) => l.slice(0, n).join(", ") + (l.length > n ? `, and ${l.length - n} more` : "");
+      const media = r.media || [];
+      const unresolved = r.unresolved || [];
+      line += media.length ? ` The model read every other file in full; binary media, not read by the model: ${some(media, 6)}.` : " The model read every file in full.";
+      if (unresolved.length) line += ` SkillSpector could not resolve ${some(unresolved, 6)}.`;
     }
     out.push(line);
     for (const f of below) out.push(`  - **${f.severity}** ${safe(f.id.split("-")[0])} · ${code(`${f.path}${f.line ? `:${f.line}` : ""}`)}: ${safe(clip(f.title, 240))}`);

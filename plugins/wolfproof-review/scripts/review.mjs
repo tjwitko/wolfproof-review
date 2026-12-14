@@ -32,7 +32,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { sortFindings, auditFindings, renderSummary, buildPrompt, buildAuditPrompt, offDiff, parseDiff, changedFromPatches, diffDisagreement, localDirName, STAMP, wolfproofCommand, reviewOutcome, finalStatus, setupRoot, scanTimeout, scanNote, ignoredBy } from "./lib.mjs";
-import { SKILLSPECTOR, planUnits, changedPaths, stageUnit, readReport, inlineFindings, commentBody, fingerprint, renderSkills, validResult } from "./skills.mjs";
+import { SKILLSPECTOR, planUnits, changedPaths, stageUnit, readReport, headIn, inlineFindings, commentBody, fingerprint, renderSkills, validResult } from "./skills.mjs";
 import { installWolfproof, installedTags, missingTools } from "./setup.mjs";
 import { botReviewComments, postInlineComment, pullFiles, upsertSummary } from "./github.mjs";
 import { makeTools, runReview, logSafe } from "./agent.mjs";
@@ -343,7 +343,7 @@ function skillsScan(o) {
         mkdirSync(o.reports, { recursive: true });
         writeFileSync(path.join(o.reports, `${String(n).padStart(2, "0")}-${(unit.root || "root").replace(/[^A-Za-z0-9._-]+/g, "_")}.json`), readFileSync(report));
       }
-      const result = readReport(error || st.tooLarge ? null : readJson(report), { unit, staged: st, error });
+      const result = readReport(error || st.tooLarge ? null : readJson(report), { unit, staged: st, error, head: (p) => headIn(staged, p) });
       units.push({ root: unit.root, kind: unit.kind, changed: unit.changed, ...result });
       console.log(`    ${result.status}: ${result.findings.length} finding(s) at HIGH or CRITICAL${result.notChecked.length ? `; not checked: ${logSafe(result.notChecked.join("; "))}` : ""}`);
     });

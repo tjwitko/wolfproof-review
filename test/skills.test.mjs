@@ -19,6 +19,7 @@ import {
   commentBody,
   fingerprint,
   renderSkills,
+  mediaKind,
 } from "../plugins/wolfproof-review/scripts/skills.mjs";
 
 const CLI = fileURLToPath(new URL("../plugins/wolfproof-review/scripts/review.mjs", import.meta.url));
@@ -310,6 +311,66 @@ test("readReport: a path the skill names that is not there is unresolved, and th
   assert.deepEqual(r3.notChecked, ["`s/SKILL.md`:16: reference_missing"]);
 });
 
+// Leading bytes of real files: a WOFF2 font, a zip archive, an ELF executable.
+const WOFF2 = Buffer.from([0x77, 0x4f, 0x46, 0x32, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x2a, 0x10, 0x00, 0x0d, 0x00, 0x00]);
+const ZIP = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x21, 0x00, 0x00, 0x00]);
+const ELF = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+
+test("readReport: binary content is media only when its bytes are what its name says", () => {
+  const files = { "fonts/a.woff2": WOFF2, "fonts/b.woff2": ZIP, "assets/tool": ELF, "assets/bundle.zip": ZIP, "assets/c.png": null };
+  const excl = Object.keys(files).map((p) => ({ path: p, reason_code: "binary_content" }));
+  const r = readReport(report({ analysis_completeness: { scope_exclusions: [excl[0]] } }), { unit: { root: "s" }, head: (p) => files[p] });
+  assert.equal(r.status, "partial", "a real font is wording 2");
+  assert.deepEqual(r.media, ["`s/fonts/a.woff2`"]);
+  assert.deepEqual(r.notChecked, []);
+  const all = readReport(report({ analysis_completeness: { scope_exclusions: excl } }), { unit: { root: "s" }, head: (p) => files[p] });
+  assert.equal(all.status, "unchecked");
+  assert.deepEqual(all.notChecked, [
+    "`s/fonts/b.woff2` is named as .woff2 media, but its bytes are not that format, and the model did not read it",
+    "`s/assets/tool` is outside SkillSpector's scope (binary_content)",
+    "`s/assets/bundle.zip` is outside SkillSpector's scope (binary_content)",
+    "`s/assets/c.png` is named as .png media, but its bytes are not that format, and the model did not read it",
+  ]);
+  // Only binary_content is split: a real image left out for another reason is still not checked.
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const other = readReport(report({ analysis_completeness: { scope_exclusions: [{ path: "big.png", reason_code: "size_limit" }] } }), { unit: { root: "s" }, head: () => png });
+  assert.deepEqual(other.notChecked, ["`s/big.png` is outside SkillSpector's scope (size_limit)"]);
+  // Without bytes to look at, nothing is media.
+  assert.equal(readReport(report({ analysis_completeness: { scope_exclusions: [excl[0]] } }), { unit: { root: "s" } }).status, "unchecked");
+});
+
+test("mediaKind: each media format by its leading bytes", () => {
+  const b = (...x) => Buffer.from(x.flatMap((v) => (typeof v === "string" ? [...v].map((c) => c.charCodeAt(0)) : [v])));
+  const cases = [
+    ["a.woff", b("wOFF", 0, 1, 0, 0)], ["a.ttf", b(0, 1, 0, 0, 0)], ["a.otf", b("OTTO", 0)],
+    ["a.png", b(0x89, "PNG", 0x0d, 0x0a, 0x1a, 0x0a)], ["a.JPG", b(0xff, 0xd8, 0xff, 0xe0)], ["a.gif", b("GIF89a")],
+    ["a.webp", b("RIFF", 0, 0, 0, 0, "WEBP")], ["a.ico", b(0, 0, 1, 0, 1)], ["a.mp3", b("ID3", 4)], ["a.wav", b("RIFF", 0, 0, 0, 0, "WAVE")],
+    ["a.ogg", b("OggS", 0)], ["a.mp4", b(0, 0, 0, 0x20, "ftypisom")], ["a.webm", b(0x1a, 0x45, 0xdf, 0xa3)],
+  ];
+  for (const [name, head] of cases) assert.equal(mediaKind(name, head), "media", name);
+  assert.equal(mediaKind("a.wav", b("RIFF", 0, 0, 0, 0, "WEBP")), "mismatch");
+  assert.equal(mediaKind("a.woff2", ZIP), "mismatch");
+  assert.equal(mediaKind("a.pdf", b("%PDF-1.7")), "other");
+  assert.equal(mediaKind("a.wasm", b(0, "asm", 1, 0, 0, 0)), "other");
+});
+
+test("skills-scan: the copy's bytes decide, a font against an executable in assets/", () => {
+  const repo = tmp();
+  put(repo, "s/SKILL.md");
+  put(repo, "s/assets/font.woff2", WOFF2);
+  put(repo, "s/assets/run", ELF);
+  const excl = (p) => report({ analysis_completeness: { scope_exclusions: [{ path: p, reason_code: "binary_content" }] } });
+  const plan = path.join(tmp(), "plan.json");
+  writeFileSync(plan, JSON.stringify({ units: [{ root: "s", kind: "skill" }], over: [] }));
+  for (const [p, status] of [["assets/font.woff2", "partial"], ["assets/run", "unchecked"]]) {
+    const { home, bin } = fakeSetup("ok", excl(p));
+    const out = path.join(home, "skills.json");
+    const r = runCli(["skills-scan", "--plan", plan, "--repo", repo, "--skillspector", bin, "--out", out], { PATH: process.env.PATH, HOME: home });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(JSON.parse(readFileSync(out, "utf8")).units[0].status, status, p);
+  }
+});
+
 // ---- What the pull request is told ---------------------------------------------------------------
 
 const DIFF = "diff --git a/s/SKILL.md b/s/SKILL.md\n--- a/s/SKILL.md\n+++ b/s/SKILL.md\n@@ -10,0 +11,3 @@\n+a\n+b\n+c\n";
@@ -347,7 +408,9 @@ test("renderSkills: what was not checked is said, in the two wordings, and nothi
   const out = renderSkills(plan, result);
   assert.match(out, /`a` \(skill\): no finding at HIGH or CRITICAL\.\n/);
   assert.match(out, /`b` \(skill\): no finding at HIGH or CRITICAL\. \*\*Not fully checked:\*\* the model's check did not cover all of it: `b\/x` is a link, not followed\. Review that by hand\./);
-  assert.match(out, /`c` \(plugin\): no finding at HIGH or CRITICAL\. The model read every file in full; SkillSpector could not resolve `c\/SKILL\.md`:3 \(reference_missing\)\./);
+  assert.match(out, /`c` \(plugin\): no finding at HIGH or CRITICAL\. The model read every file in full\. SkillSpector could not resolve `c\/SKILL\.md`:3 \(reference_missing\)\./);
+  const withMedia = renderSkills({ units: [{ root: "m", kind: "skill" }], over: [] }, { units: [{ root: "m", kind: "skill", status: "partial", findings: [], notChecked: [], unresolved: [], media: ["`m/a.woff2`"] }] });
+  assert.match(withMedia, /`m` \(skill\): no finding at HIGH or CRITICAL\. The model read every other file in full; binary media, not read by the model: `m\/a\.woff2`\./);
   assert.match(out, /`d` \(skill\): \*\*not checked\.\*\* The skills job has no result for it\./);
   assert.match(out, /\*\*Not checked:\*\* `e` \(skill\)\. A pull request gets at most 8 directories scanned\./);
   assert.equal(renderSkills({ units: [], over: [] }, result), "");
