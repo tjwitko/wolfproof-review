@@ -169,7 +169,6 @@ jobs:
       contents: read
     env:
       CLI: .wolfproof-review/plugins/wolfproof-review/scripts/review.mjs
-      OUT: ${{ runner.temp }}/wolfproof-skills
     steps:
       - name: Check out the pull request, to read
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -198,15 +197,15 @@ jobs:
           PROVIDER: ${{ inputs.provider }}
           BASE_URL: ${{ inputs.base-url }}
         run: |
-          mkdir -p "$OUT"
+          mkdir -p "$RUNNER_TEMP/wolfproof-skills"
           base=$(git -C pr-head merge-base "$BASE_SHA" "$HEAD_SHA")
           noattr=$(git -C pr-head hash-object -t tree /dev/null)
           git -C pr-head --attr-source="$noattr" -c core.quotePath=false diff --no-color --no-ext-diff -U0 -M "$base" "$HEAD_SHA" > "$RUNNER_TEMP/skills-diff.patch"
           git -C pr-head ls-files -z > "$RUNNER_TEMP/skills-files.txt"
           rm -rf pr-head/.git
-          node "$CLI" skills-plan --diff "$RUNNER_TEMP/skills-diff.patch" --files "$RUNNER_TEMP/skills-files.txt" --ignore "$IGNORE" --out "$OUT/plan.json"
+          node "$CLI" skills-plan --diff "$RUNNER_TEMP/skills-diff.patch" --files "$RUNNER_TEMP/skills-files.txt" --ignore "$IGNORE" --out "$RUNNER_TEMP/wolfproof-skills/plan.json"
           # SkillSpector is given the key as ANTHROPIC_API_KEY, for Anthropic's own API only.
-          if [ "$(jq '.units | length' "$OUT/plan.json")" = 0 ]; then status=none
+          if [ "$(jq '.units | length' "$RUNNER_TEMP/wolfproof-skills/plan.json")" = 0 ]; then status=none
           elif [ "$FORK" = "true" ]; then status=fork
           elif [ "$PROVIDER" != anthropic ] || [ -n "$BASE_URL" ]; then status=provider
           elif [ "$HAS_KEY" != "true" ]; then status=no-key
@@ -248,10 +247,10 @@ jobs:
           MODEL: ${{ inputs.model }}
         run: |
           if [ "$STATUS" = run ]; then
-            node "$CLI" skills-scan --plan "$OUT/plan.json" --repo pr-head --skillspector .skillspector/.venv/bin/skillspector \
-              --model "$MODEL" --minutes 22 --out "$OUT/skills.json"
+            node "$CLI" skills-scan --plan "$RUNNER_TEMP/wolfproof-skills/plan.json" --repo pr-head --skillspector .skillspector/.venv/bin/skillspector \
+              --model "$MODEL" --minutes 22 --out "$RUNNER_TEMP/wolfproof-skills/skills.json"
           else
-            node "$CLI" skills-scan --plan "$OUT/plan.json" --status "$STATUS" --out "$OUT/skills.json"
+            node "$CLI" skills-scan --plan "$RUNNER_TEMP/wolfproof-skills/plan.json" --status "$STATUS" --out "$RUNNER_TEMP/wolfproof-skills/skills.json"
           fi
 
       - name: Hand the result to the review job

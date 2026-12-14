@@ -122,6 +122,12 @@ test("the skills job: a read-only token, the key in its scan step only, SkillSpe
   const { SKILLSPECTOR } = await import("../plugins/wolfproof-review/scripts/skills.mjs");
   assert.match(job, new RegExp(`repository: ${SKILLSPECTOR.repository}\\n\\s+ref: ${SKILLSPECTOR.commit} # v${SKILLSPECTOR.version.replace(/\./g, "\\.")}\\n`));
   assert.match(job, /run: uv sync --frozen --no-dev --project \.skillspector\n/);
+  // CI installs it the same way, from the same commit, with the same uv.
+  const ci = read(".github/workflows/ci.yml");
+  for (const text of [job, ci]) {
+    assert.match(text, new RegExp(`ref: ${SKILLSPECTOR.commit} # v${SKILLSPECTOR.version.replace(/\./g, "\\.")}\\n`));
+    assert.match(text, /uses: astral-sh\/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10\.4\.2\n\s+with:\n\s+version: 0\.13\.15\n/);
+  }
   // The review job posts, after the check of where the model's own comments landed.
   const review = workflow.slice(workflow.indexOf("\n  review:\n"));
   assert.match(review, /\n    needs: \[scan, skills\]\n/);
