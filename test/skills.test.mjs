@@ -226,6 +226,38 @@ test("stageUnit and scrubSecrets: a value that names its source is kept, and a p
   assert.equal(scrubSecrets(`api_password=${pw}`), "api_password=<redacted>");
 });
 
+test("scrubSecrets: a private key is redacted line for line, so what follows keeps its line number", () => {
+  const B = ["-----BEGIN ", "RSA PRIVATE KEY-----"].join("");
+  const E = ["-----END ", "RSA PRIVATE KEY-----"].join("");
+  assert.equal(scrubSecrets(`a: 1\nkey: |\n  ${B}\n  MIIEow\n  abc\n  ${E}\nlast: 9\n`), "a: 1\nkey: |\n  <redacted>\n  <redacted>\n  <redacted>\n  <redacted>\nlast: 9\n");
+  // With no END line, the key runs through its base64 and PEM headers, not to the end of the text.
+  assert.equal(scrubSecrets(`a: 1\n${B}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,AB12\n\nMIIEow\nabc\nlast: 9\n`), "a: 1\n<redacted>\n<redacted>\n<redacted>\n\n<redacted>\n<redacted>\nlast: 9\n");
+  assert.equal(scrubSecrets("# x\n```\n" + `${B}\nMIIEow\n${E}\n` + "```\nafter\n"), "# x\n```\n<redacted>\n<redacted>\n<redacted>\n```\nafter\n");
+  assert.equal(scrubSecrets(`k = "${B}\r\nMIIEow\r\n${E}"\r\nnext\r\n`), 'k = "<redacted>\r\n<redacted>\r\n<redacted>"\r\nnext\r\n');
+});
+
+test("scrubSecrets: every text file of this repository keeps its line count", () => {
+  const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
+  let files = 0;
+  const walk = (dir) => {
+    for (const n of readdirSync(dir)) {
+      if ([".git", "node_modules", ".skillspector", ".venv"].includes(n)) continue;
+      const p = path.join(dir, n);
+      const st = lstatSync(p);
+      if (st.isDirectory()) walk(p);
+      else if (st.isFile() && st.size < 1_000_000) {
+        const b = readFileSync(p);
+        if (b.includes(0)) continue;
+        const t = b.toString("utf8");
+        files++;
+        assert.equal(scrubSecrets(t).split("\n").length, t.split("\n").length, path.relative(root, p));
+      }
+    }
+  };
+  walk(root);
+  assert.ok(files > 30, `${files} files`);
+});
+
 test("redactEnv: a quoted value over several lines is redacted to its closing quote, line for line", () => {
   const key = ["-----BEGIN ", "PRIVATE KEY-----"].join("");
   const end = ["-----END ", "PRIVATE KEY-----"].join("");

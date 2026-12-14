@@ -259,7 +259,6 @@ function fileRedactor(rel) {
 
 // Token shapes, by the prefix each issuer gives its tokens, and private keys.
 const TOKEN_SHAPES = [
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
   /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
   /\bgithub_pat_[A-Za-z0-9_]{20,}/g,
   /\bnpm_[A-Za-z0-9]{20,}/g,
@@ -327,9 +326,25 @@ function looksRandom(s) {
   return classes >= 3 || entropy(s) >= 3.5;
 }
 
-/** Text with token shapes, credentials in URLs and headers, and token-like runs replaced by <redacted>. */
+// A private key, the one secret that spans lines: to its END line, or with none, through the base64
+// lines and PEM headers (Proc-Type:, DEK-Info:) after it.
+const PRIVATE_KEY = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----|(?:\r?\n[ \t]*(?:[A-Za-z0-9+\/=]+|(?:[A-Z][A-Za-z]*(?:-[A-Za-z]+)+|Comment): [^\n]*)?(?=\r?\n|$))*)/g;
+
+/**
+ * Text with token shapes, credentials in URLs and headers, and token-like runs replaced by
+ * <redacted>, with as many lines as it had: findings are posted by line. A private key becomes one
+ * <redacted> a line, its indentation kept, and every other rule reads one line at a time.
+ */
 export function scrubSecrets(text) {
-  let t = String(text ?? "");
+  const keys = String(text ?? "").replace(PRIVATE_KEY, (m) => m.replace(/[^\r\n]+/g, (line) => `${/^[ \t]*/.exec(line)[0]}<redacted>`));
+  return keys
+    .split("\n")
+    .map(scrubLine)
+    .join("\n");
+}
+
+function scrubLine(line) {
+  let t = line;
   for (const re of TOKEN_SHAPES) t = t.replace(re, "<redacted>");
   // A URL's user:password@, and a query value whose name is a credential's.
   t = t.replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^\s\/:@<>]*):[^\s@\/<>]+@/gi, "$1:<redacted>@");
