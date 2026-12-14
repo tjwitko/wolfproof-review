@@ -133,6 +133,11 @@ test("the skills job: a read-only token, the key in its scan step only, SkillSpe
   assert.match(review, /\n    needs: \[scan, skills\]\n/);
   assert.ok(review.indexOf("- name: Post the agent-file findings") > review.indexOf("- name: Check where the comments landed"));
   assert.ok(review.indexOf("- name: Keep only the agent-file result") > review.indexOf("- name: Download the agent-file check"));
+  // With no agent files changed there is no artifact: the download is skipped, not failed.
+  assert.match(job, /\n    outputs:\n      status: \$\{\{ steps\.plan\.outputs\.status \}\}\n/);
+  assert.match(review, /- name: Download the agent-file check\n        if: needs\.skills\.outputs\.status != '' && needs\.skills\.outputs\.status != 'none'\n/);
+  // The upload's condition is the same, so whenever the review job asks, there is something to fetch.
+  assert.match(job, /- name: Hand the result to the review job\n        if: \$\{\{ !cancelled\(\) && steps\.plan\.outputs\.status != '' && steps\.plan\.outputs\.status != 'none' \}\}\n/);
   assert.match(review, /find \.wolfproof-review-skills -mindepth 1 -maxdepth 1 \\\( ! -type f -o ! -name skills\.json \\\) -exec rm -rf \{\} \+/);
 });
 
