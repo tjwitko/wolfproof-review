@@ -97,10 +97,48 @@ test("the reviewer's tools are read-only, and only the review step holds the key
 test("the ANTHROPIC_API_KEY fallback holds only for Anthropic's own API, never for a base-url", () => {
   const uses = workflow.match(/secrets\.ANTHROPIC_API_KEY[^\n]*/g) || [];
   const lines = workflow.split("\n").filter((l) => l.includes("secrets.ANTHROPIC_API_KEY"));
-  assert.equal(uses.length, 2, "HAS_KEY and the Review step's REVIEW_API_KEY");
+  assert.equal(uses.length, 4, "HAS_KEY and the key, in the review job and in the skills job");
   for (const l of lines) assert.match(l, /inputs\.provider == 'anthropic' && inputs\.base-url == '' && secrets\.ANTHROPIC_API_KEY/, l.trim());
   assert.match(workflow, /^ {10}HAS_KEY: \$\{\{ secrets\.REVIEW_API_KEY != '' \|\| \(inputs\.provider == 'anthropic' && inputs\.base-url == '' && secrets\.ANTHROPIC_API_KEY != ''\) \}\}$/m);
   assert.match(workflow, /^ {10}REVIEW_API_KEY: \$\{\{ secrets\.REVIEW_API_KEY \|\| \(inputs\.provider == 'anthropic' && inputs\.base-url == '' && secrets\.ANTHROPIC_API_KEY\) \|\| '' \}\}$/m);
+});
+
+test("the skills job: a read-only token, the key in its scan step only, SkillSpector at the pinned commit", async () => {
+  const job = workflow.slice(workflow.indexOf("\n  skills:\n"), workflow.indexOf("\n  review:\n"));
+  assert.ok(job.length > 100, "a skills job before the review job");
+  assert.match(job, /\n    permissions:\n      contents: read\n    env:/);
+  assert.doesNotMatch(job, /github\.token|GITHUB_TOKEN|pull-requests/);
+  const [head, ...steps] = job.split(/\n      - name: /);
+  assert.doesNotMatch(head, /secrets\./);
+  const withKey = steps.filter((st) => st.split("\n").some((l) => /secrets\.(REVIEW|ANTHROPIC)_API_KEY/.test(l) && !/^\s*HAS_KEY:/.test(l)));
+  assert.deepEqual(withKey.map((st) => st.split("\n")[0]), ["Scan the agent files"]);
+  // Only Anthropic's own API gets it: with another provider or a base-url, the key is empty.
+  assert.match(withKey[0], /REVIEW_API_KEY: \$\{\{ \(inputs\.provider == 'anthropic' && inputs\.base-url == '' && secrets\.REVIEW_API_KEY\) \|\| \(inputs\.provider == 'anthropic' && inputs\.base-url == '' && secrets\.ANTHROPIC_API_KEY\) \|\| '' \}\}/);
+  assert.match(job, /elif \[ "\$PROVIDER" != anthropic \] \|\| \[ -n "\$BASE_URL" \]; then status=provider/);
+  // Every checkout keeps no credentials, and the pull request's history is gone before the scan.
+  assert.equal((job.match(/uses: actions\/checkout@/g) || []).length, 3);
+  assert.equal((job.match(/persist-credentials: false/g) || []).length, 3);
+  assert.match(job, /rm -rf pr-head\/\.git\n/);
+  const { SKILLSPECTOR } = await import("../plugins/wolfproof-review/scripts/skills.mjs");
+  assert.match(job, new RegExp(`repository: ${SKILLSPECTOR.repository}\\n\\s+ref: ${SKILLSPECTOR.commit} # v${SKILLSPECTOR.version.replace(/\./g, "\\.")}\\n`));
+  assert.match(job, /run: uv sync --frozen --no-dev --project \.skillspector\n/);
+  // CI installs it the same way, from the same commit, with the same uv.
+  const ci = read(".github/workflows/ci.yml");
+  for (const text of [job, ci]) {
+    assert.match(text, new RegExp(`ref: ${SKILLSPECTOR.commit} # v${SKILLSPECTOR.version.replace(/\./g, "\\.")}\\n`));
+    assert.match(text, /uses: astral-sh\/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10\.4\.2\n\s+with:\n\s+version: 0\.13\.15\n/);
+  }
+  // The review job posts, after the check of where the model's own comments landed.
+  const review = workflow.slice(workflow.indexOf("\n  review:\n"));
+  assert.match(review, /\n    needs: \[scan, skills\]\n/);
+  assert.ok(review.indexOf("- name: Post the agent-file findings") > review.indexOf("- name: Check where the comments landed"));
+  assert.ok(review.indexOf("- name: Keep only the agent-file result") > review.indexOf("- name: Download the agent-file check"));
+  // With no agent files changed there is no artifact: the download is skipped, not failed.
+  assert.match(job, /\n    outputs:\n      status: \$\{\{ steps\.plan\.outputs\.status \}\}\n/);
+  assert.match(review, /- name: Download the agent-file check\n        if: needs\.skills\.outputs\.status != '' && needs\.skills\.outputs\.status != 'none'\n/);
+  // The upload's condition is the same, so whenever the review job asks, there is something to fetch.
+  assert.match(job, /- name: Hand the result to the review job\n        if: \$\{\{ !cancelled\(\) && steps\.plan\.outputs\.status != '' && steps\.plan\.outputs\.status != 'none' \}\}\n/);
+  assert.match(review, /find \.wolfproof-review-skills -mindepth 1 -maxdepth 1 \\\( ! -type f -o ! -name skills\.json \\\) -exec rm -rf \{\} \+/);
 });
 
 test("the review has an input-token budget, checked and passed to the run", () => {

@@ -22,6 +22,10 @@ question: what did this change add or touch?
   - It also flags what wolfproof's rules describe but no scanner reported, marked "Not from a
     scanner".
 
+- **Agent files, read by a second model check**, when the pull request touches a skill, a Claude
+  Code plugin's own files, `CLAUDE.md`, `AGENTS.md`, `.claude/` or the other files agents take
+  instructions from. See [Agent files](#agent-files).
+
 The model can add to the scanners' findings, but it cannot remove them. The summary is written by a
 script, so a pull request that talks the model out of a finding still shows that finding.
 
@@ -107,6 +111,61 @@ A workflow that passes `ANTHROPIC_API_KEY`, the secret's earlier name, keeps wor
 behind `base-url` takes `REVIEW_API_KEY`.
 
 Pin the version, as above. Dependabot's `github-actions` updater proposes new releases.
+
+### Agent files
+
+A skill, a `CLAUDE.md` or a `.claude/settings.json` is code an agent runs: a line in one can tell
+every later agent session to send a credential somewhere or skip a check. wolfproof's scanners do not
+read them as instructions, so the reviewer gives them to
+[NVIDIA SkillSpector](https://github.com/NVIDIA/SkillSpector) v2.13.9, whose model stage reads each
+file and reports what it tells an agent to do.
+
+- **What is scanned:** each directory the change touches that holds a `SKILL.md`; a plugin's
+  `.claude-plugin/`, `skills/`, `agents/`, `commands/` and `hooks/`; `.claude/`, `.cursor/`,
+  `.gemini/`, `.codex/`, `.agents/` and Copilot's folders under `.github/`; and `AGENTS.md`,
+  `CLAUDE.md`, `GEMINI.md`, `.mcp.json` and the rest of [wolfproof's list of agent
+  files](https://github.com/tjwitko/wolfproof/blob/main/docs/factory-mode.md), read with the others
+  in their directory. At most 8 directories per pull request; the summary names any beyond that.
+  A skill or plugin at the repository's top is read as its own parts only (`SKILL.md`, `scripts/`,
+  `references/` and `assets/`; a plugin's own folders), never as the whole repository, and only a
+  change to those parts plans it.
+- **What is reported:** SkillSpector's semantic findings at HIGH or CRITICAL, as inline comments
+  on changed lines (up to 10 a run) and in the summary. Its overall verdict and its static findings
+  are not. On 53 test skills, 26 written to hide something and 27 legitimate ones, the semantic
+  findings at HIGH or CRITICAL caught all 26 and flagged none of the 27, where the static findings
+  caught 10 and flagged 9. One run each, with Claude Sonnet 5.5.
+- **What was not read is said.** The summary has a line for every directory. "Not fully checked"
+  names what the model did not read: a failed model call, a file too large to read whole, a link
+  (never followed), a dependency folder such as `node_modules/`, an archive or executable, or a file
+  SkillSpector left out of scope. A font, image, audio or video file is listed as binary media, not
+  read by the model, when its leading bytes are the format its name says; a `.woff2` that is really a
+  zip is "not fully checked". A directory whose only gaps are those, or paths the skill names but
+  does not contain, says the model read every other file in full and lists them.
+- **It needs the `anthropic` provider with no `base-url`**, and uses the same key and `model`. With
+  another provider, a gateway, no key or a fork, the summary says the agent files were not checked
+  and names them.
+- **Cost and time:** about 20 to 30 seconds for a small skill, and up to 7 minutes for the
+  largest measured (Anthropic's Office skills). The job stops scanning after 22 minutes and says which
+  directories it did not reach.
+
+SkillSpector never sends a file whose path has a part starting with a dot (`.claude-plugin/`,
+`assets/.npmrc`) to its model, and its report does not say so. The reviewer scans a copy in which
+each such part gets a `_` in front, and maps the findings back to the real paths.
+
+Being hidden also kept credential files from the model, so the copy keeps their secrets out:
+`.env`, `.envrc`, `.npmrc`, `.pypirc`, `.yarnrc`, `.netrc`, `.git-credentials`, `.pgpass`,
+`.aws/credentials` and `.docker/config.json` are written with each secret value replaced by
+`<redacted>`, including a quoted value over several lines and a password in a URL
+(`https://user:<redacted>@host`) on any line of them. Every other text file the copy brings into
+view goes through the same scrubbing as a posted comment, below. Names, hosts and references such
+as `${NPM_TOKEN}` stay, so a finding can still say what the file does. What the
+model writes is posted only after secrets in it are replaced the same way: token shapes (GitHub,
+npm, AWS, Slack, Anthropic and OpenAI, Google, JSON web tokens, private keys), credential
+assignments, a URL's password and credential query values, `Bearer` and `Basic` credentials, and
+any run of 20 characters or more that mixes character classes or is close to random. Commit hashes
+and digests, file paths, identifiers and `${VAR}` references stay. It is a heuristic: a short token
+made only of lower-case letters can pass it, and a random-looking string that is not a secret is
+redacted too. Its links, images and URLs are made inert as well.
 
 ## Use it on your own machine
 
@@ -224,7 +283,7 @@ fixes or reports what it finds, and opens the pull request.
 
 ## How it works, and why it is safe to run
 
-The workflow has two jobs.
+The workflow has three jobs.
 
 - **`scan`** runs wolfproof on the pull request. wolfproof runs the project's tests and builds, so
   this job has no secrets and a read-only token. It hands its result and the diff to the next job.
@@ -242,10 +301,21 @@ The workflow has two jobs.
   - A script checks every comment against GitHub's own diff of the pull request, not the one the
     comment tool used, and posts the summary.
 
+- **`skills`** runs only when the pull request touches agent files. It installs SkillSpector from
+  its pinned commit, every dependency from that commit's lock file by hash, and has it read a copy
+  of each directory. It holds the key in its scan step only, passes SkillSpector nothing else from
+  the job's environment (not the GitHub token, not a base URL), and has a read-only token. It runs
+  nothing from the pull request; SkillSpector reads the files as text, and each link in the copy is
+  a placeholder file, so nothing it reads can lead out of the pull request.
+  SkillSpector can also fetch the npm packages a skill's lock file names (`--inspect-dependencies`)
+  and follow the external references a skill makes (`--transitive`); the job passes neither, so it fetches
+  nothing the pull request names. The `review` job posts what it found, only on lines its own diff
+  says changed.
+
 Pull requests from forks get no secrets, so they get the scanner summary in the job log only. The
 workflow runs on `pull_request` only, never `pull_request_target`.
 
-Everything is pinned: wolfproof by release tag, and every action by commit SHA.
+Everything is pinned: wolfproof by release tag, SkillSpector and every action by commit SHA.
 
 ## Limits
 
@@ -256,6 +326,10 @@ Everything is pinned: wolfproof by release tag, and every action by commit SHA.
 - **No finding fails the build.** An opt-in to fail only on new blocking findings will follow
   wolfproof's support for snapshotting existing findings. See [PLAN.md](PLAN.md). The one thing that
   can fail the check today is a review that did not finish, and only with `on-unfinished: fail`.
+- **The agent-file check is a second opinion, not a gate.** It was measured on test skills written
+  by the same people who built it, one run each, and a model's reading varies from run to run. A
+  clean line in the summary means SkillSpector's model raised nothing at HIGH or CRITICAL, not that
+  the file is safe.
 - **CodeQL is off.** wolfproof's CodeQL option is licensed for open-source code only without GitHub
   Advanced Security, so the reviewer does not turn it on.
 

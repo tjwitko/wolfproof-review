@@ -17,9 +17,11 @@ name: wolfproof review
 #       secrets:
 #         REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
 #
-# Two jobs, so the job that runs the project's code never holds the API key. `scan` runs wolfproof,
+# Separate jobs, so the job that runs the project's code never holds the API key. `scan` runs wolfproof,
 # which runs the project's tests and builds, with no secrets and a read-only token. `review` runs no
 # project code: it reads the pull request as files, and the model may only read, search and comment.
+# `skills`, when the pull request touches agent files, has SkillSpector read them, with the key and a
+# read-only token, and hands its findings to `review` to post.
 
 on:
   workflow_call:
@@ -150,9 +152,123 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  # The agent files the pull request touches (skills, a plugin's own files, CLAUDE.md, .claude/ and
+  # the rest wolfproof's factory mode lists), read by NVIDIA SkillSpector's model stage. Advisory,
+  # like the rest. Its own job, so the third-party tool never holds a token that can write: this job
+  # can only read, and the review job posts what it found. Nothing from the pull request is executed
+  # here; SkillSpector reads its files as text.
+  skills:
+    name: skills
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: wolfproof-review-skills-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    # none: no agent files changed, so there is no result to hand on, and the review job does not ask.
+    outputs:
+      status: ${{ steps.plan.outputs.status }}
+    permissions:
+      contents: read
+    env:
+      CLI: .wolfproof-review/plugins/wolfproof-review/scripts/review.mjs
+    steps:
+      - name: Check out the pull request, to read
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: pr-head
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out wolfproof-review
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: tjwitko/wolfproof-review
+          ref: ${{ inputs.review-ref || env.REVIEW_VERSION }}
+          path: .wolfproof-review
+          persist-credentials: false
+
+      - name: Find the agent files the pull request touches
+        id: plan
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          IGNORE: ${{ inputs.paths-ignore }}
+          HAS_KEY: ${{ secrets.REVIEW_API_KEY != '' || (inputs.provider == 'anthropic' && inputs.base-url == '' && secrets.ANTHROPIC_API_KEY != '') }}
+          FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+          PROVIDER: ${{ inputs.provider }}
+          BASE_URL: ${{ inputs.base-url }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/wolfproof-skills"
+          base=$(git -C pr-head merge-base "$BASE_SHA" "$HEAD_SHA")
+          noattr=$(git -C pr-head hash-object -t tree /dev/null)
+          git -C pr-head --attr-source="$noattr" -c core.quotePath=false diff --no-color --no-ext-diff -U0 -M "$base" "$HEAD_SHA" > "$RUNNER_TEMP/skills-diff.patch"
+          git -C pr-head ls-files -z > "$RUNNER_TEMP/skills-files.txt"
+          rm -rf pr-head/.git
+          node "$CLI" skills-plan --diff "$RUNNER_TEMP/skills-diff.patch" --files "$RUNNER_TEMP/skills-files.txt" --ignore "$IGNORE" --out "$RUNNER_TEMP/wolfproof-skills/plan.json"
+          # SkillSpector is given the key as ANTHROPIC_API_KEY, for Anthropic's own API only.
+          if [ "$(jq '.units | length' "$RUNNER_TEMP/wolfproof-skills/plan.json")" = 0 ]; then status=none
+          elif [ "$FORK" = "true" ]; then status=fork
+          elif [ "$PROVIDER" != anthropic ] || [ -n "$BASE_URL" ]; then status=provider
+          elif [ "$HAS_KEY" != "true" ]; then status=no-key
+          else status=run
+          fi
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          echo "Agent files: $status"
+
+      - name: Check out SkillSpector at the pinned commit
+        if: steps.plan.outputs.status == 'run'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: NVIDIA/SkillSpector
+          ref: 9af01233e8f77a83c230829787e243e56d5c24e7 # v2.13.9
+          path: .skillspector
+          persist-credentials: false
+
+      - name: Install uv
+        if: steps.plan.outputs.status == 'run'
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: 0.13.15
+          enable-cache: false
+
+      # Every dependency from SkillSpector's own uv.lock, by hash; no development tools.
+      - name: Install SkillSpector
+        if: steps.plan.outputs.status == 'run'
+        run: uv sync --frozen --no-dev --project .skillspector
+
+      # The key is in this step's environment and no other. review.mjs passes SkillSpector the key,
+      # the provider and the model, and a few variables such as PATH; not the GitHub token, not a
+      # base URL.
+      - name: Scan the agent files
+        if: steps.plan.outputs.status != '' && steps.plan.outputs.status != 'none'
+        timeout-minutes: 25
+        env:
+          REVIEW_API_KEY: ${{ (inputs.provider == 'anthropic' && inputs.base-url == '' && secrets.REVIEW_API_KEY) || (inputs.provider == 'anthropic' && inputs.base-url == '' && secrets.ANTHROPIC_API_KEY) || '' }}
+          STATUS: ${{ steps.plan.outputs.status }}
+          MODEL: ${{ inputs.model }}
+        run: |
+          if [ "$STATUS" = run ]; then
+            node "$CLI" skills-scan --plan "$RUNNER_TEMP/wolfproof-skills/plan.json" --repo pr-head --skillspector .skillspector/.venv/bin/skillspector \
+              --model "$MODEL" --minutes 22 --out "$RUNNER_TEMP/wolfproof-skills/skills.json"
+          else
+            node "$CLI" skills-scan --plan "$RUNNER_TEMP/wolfproof-skills/plan.json" --status "$STATUS" --out "$RUNNER_TEMP/wolfproof-skills/skills.json"
+          fi
+
+      - name: Hand the result to the review job
+        if: ${{ !cancelled() && steps.plan.outputs.status != '' && steps.plan.outputs.status != 'none' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wolfproof-review-skills
+          path: ${{ runner.temp }}/wolfproof-skills/skills.json
+          retention-days: 7
+          if-no-files-found: warn
+          overwrite: true
+
   review:
     name: review
-    needs: scan
+    needs: [scan, skills]
     if: ${{ !cancelled() && github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -214,6 +330,23 @@ jobs:
           find "$IN" -mindepth 1 -maxdepth 1 \( ! -type f -o ! \( -name diff.patch -o -name files.txt -o -name result.json -o -name meta.json \) \) -exec rm -rf {} +
           ls -A "$IN"
 
+      - name: Download the agent-file check
+        if: needs.skills.outputs.status != '' && needs.skills.outputs.status != 'none'
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wolfproof-review-skills
+          path: .wolfproof-review-skills
+
+      # The skills job runs no code from the pull request, but its result holds text SkillSpector's
+      # model wrote about the pull request's files. Keep the one file, as a plain file; review.mjs keeps
+      # only the fields it expects, and comments only on lines this job's own diff says changed.
+      - name: Keep only the agent-file result
+        run: |
+          mkdir -p .wolfproof-review-skills
+          find .wolfproof-review-skills -mindepth 1 -maxdepth 1 \( ! -type f -o ! -name skills.json \) -exec rm -rf {} +
+          ls -A .wolfproof-review-skills
+
       # The change itself, from the pull request's commits, in place of the scan's diff.patch and
       # files.txt: the scan job ran the pull request's code, which could have rewritten them to widen
       # the lines the model may comment on and blind the check of where it commented. This history is
@@ -265,6 +398,14 @@ jobs:
           [ -f "$IN/result.json" ] && args+=(--result "$IN/result.json")
           node "$CLI" sort "${args[@]}" --diff "$IN/diff.patch" --files "$IN/files.txt" \
             --root "$(jq -r '.root // ""' "$IN/meta.json")" --ignore "$IGNORE" --meta "$IN/meta.json" --out "$IN/sorted.json"
+
+      # The same plan the skills job made, from this job's own diff: which directories the summary
+      # must account for, whatever the skills job left.
+      - name: Find the agent files the pull request touches
+        if: hashFiles('.wolfproof-review-input/diff.patch') != ''
+        env:
+          IGNORE: ${{ inputs.paths-ignore }}
+        run: node "$CLI" skills-plan --diff "$IN/diff.patch" --files "$IN/files.txt" --ignore "$IGNORE" --out "$IN/skills-plan.json"
 
       - name: Decide whether the model reviews
         id: plan
@@ -356,6 +497,17 @@ jobs:
           SINCE: ${{ steps.plan.outputs.since }}
         run: node "$CLI" check --diff "$IN/diff.patch" --since "$SINCE" --out "$IN/check.json"
 
+      # After the check above, which counts the model's comments only.
+      - name: Post the agent-file findings
+        if: ${{ !cancelled() && hashFiles('.wolfproof-review-skills/skills.json') != '' && hashFiles('.wolfproof-review-input/skills-plan.json') != '' }}
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          node "$CLI" skills-post --skills .wolfproof-review-skills/skills.json --diff "$IN/diff.patch" \
+            --head "$HEAD_SHA" --out "$IN/skills-posted.json"
+
       - name: Post the summary
         if: ${{ !cancelled() }}
         env:
@@ -378,6 +530,9 @@ jobs:
           [ -f "$IN/sorted.json" ] && args+=(--sorted "$IN/sorted.json") || args+=(--sorted /dev/null)
           # The summary is posted whatever the input says; a value the plan step refused reads as warn.
           [ "$ON_UNFINISHED" = fail ] || ON_UNFINISHED=warn
+          [ -f "$IN/skills-plan.json" ] && args+=(--skills-plan "$IN/skills-plan.json")
+          [ -f .wolfproof-review-skills/skills.json ] && args+=(--skills .wolfproof-review-skills/skills.json)
+          [ -f "$IN/skills-posted.json" ] && args+=(--skills-posted "$IN/skills-posted.json")
           node "$CLI" summary "${args[@]}" --status "$status" --on-unfinished="$ON_UNFINISHED" --post
 
       # Last, after the summary is posted: the outputs a caller can read, and with on-unfinished: fail
