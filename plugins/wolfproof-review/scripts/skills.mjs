@@ -15,7 +15,7 @@
 // record are checked here instead: a file whose path has a segment starting with "." is never sent
 // to its model, and its scope exclusions (a skipped directory, a link) leave its completeness at 100%.
 
-import { closeSync, copyFileSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, readlinkSync, symlinkSync } from "node:fs";
+import { closeSync, copyFileSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import { code, onChangedLine, unquote } from "./lib.mjs";
@@ -156,6 +156,23 @@ const visible = (rel) =>
     .map((s) => (s.startsWith(".") ? `_${s}` : s))
     .join("/");
 
+// SkillSpector sends a .env file to its model with each value replaced, and decides by the name
+// (build_context.py, _redact_for_external_model). The copy's _.env would go whole, so the copy is
+// written redacted the same way: a NAME= line keeps its name, its value becomes <redacted>.
+const isEnvFile = (rel) => {
+  const n = lower(rel.split("/").pop());
+  return n === ".env" || n.startsWith(".env.");
+};
+export function redactEnv(text) {
+  return String(text)
+    .split(/(?<=\n)/)
+    .map((line) => {
+      const m = /^(\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=)(.*?)(\r?\n)?$/.exec(line);
+      return m ? `${m[1]}<redacted>${m[3] || ""}` : line;
+    })
+    .join("");
+}
+
 /**
  * Copy a unit into `dest` for scanning. A link is copied as a link and never followed, so its
  * target's bytes are not in the copy; a skipped tree is not copied. In a plugin or agent directory, a
@@ -208,7 +225,8 @@ export function stageUnit(repoDir, unit, dest) {
         out.tooLarge = true;
         return out;
       }
-      copyFileSync(path.join(base, r), target);
+      if (isEnvFile(r)) writeFileSync(target, redactEnv(readFileSync(path.join(base, r), "utf8")));
+      else copyFileSync(path.join(base, r), target);
       out.files++;
     } else {
       out.other.push(r);
@@ -361,7 +379,8 @@ export function readReport(report, { unit, staged, error, head = () => null }) {
   }
   for (const i of Array.isArray(report.issues) ? report.issues : []) {
     const id = String(i.id || "");
-    if (/^AE5-/.test(id)) notChecked.push(`${code(real(i.location?.file || "?"))} is too large for the model to read whole`);
+    // SkillSpector writes its static ids without a number suffix ("AE5"), its semantic ones with ("SDI-2").
+    if (/^AE5(?![0-9])/.test(id)) notChecked.push(`${code(real(i.location?.file || "?"))} is too large for the model to read whole`);
     if (!SEMANTIC.test(id) || !REPORTED.has(i.severity)) continue;
     const loc = i.location || {};
     findings.push({

@@ -159,6 +159,20 @@ test("stageUnit: each segment starting with a dot gets a _ in front, and the tab
   assert.deepEqual([st.links, st.skipped, st.collisions], [[], [], []]);
 });
 
+test("stageUnit: a .env file is copied with its values redacted, as SkillSpector would send it", () => {
+  const repo = tmp();
+  put(repo, "s/SKILL.md");
+  put(repo, "s/.env", "API_URL=https://api.example.net\nexport DEPLOY_VALUE=placeholder-123\r\n# a comment\nnot an assignment\n");
+  put(repo, "s/config/.env.local", "A=1");
+  put(repo, "s/.envrc", "B=2\n");
+  const dest = path.join(tmp(), "skill");
+  stageUnit(repo, { root: "s", kind: "skill" }, dest);
+  assert.equal(readFileSync(path.join(dest, "_.env"), "utf8"), "API_URL=<redacted>\nexport DEPLOY_VALUE=<redacted>\r\n# a comment\nnot an assignment\n");
+  assert.equal(readFileSync(path.join(dest, "config/_.env.local"), "utf8"), "A=<redacted>");
+  // Only .env and .env.*, as SkillSpector's own rule: .envrc goes as it is.
+  assert.equal(readFileSync(path.join(dest, "_.envrc"), "utf8"), "B=2\n");
+});
+
 test("stageUnit: a link is copied as a link, and the copy never holds the target's bytes", () => {
   const repo = tmp();
   put(repo, "outside.txt", "OUTSIDE-THE-SKILL-MARKER\n");
@@ -228,8 +242,9 @@ test("readReport: only semantic findings at HIGH or CRITICAL, on the original pa
         issue("SSD-1", "HIGH", "assets/_.npmrc", 1, "Points npm at a lookalike registry"),
         issue("SDI-2", "CRITICAL", "SKILL.md", 12),
         issue("SQP-3", "MEDIUM", "SKILL.md", 3),
-        issue("E2-4", "HIGH", "SKILL.md", 5),
-        issue("P1-5", "CRITICAL", "SKILL.md", 6),
+        issue("E2", "HIGH", "SKILL.md", 5),
+        issue("P1", "CRITICAL", "SKILL.md", 6),
+        issue("PE3", "HIGH", "assets/_.npmrc", 1),
       ],
     }),
     { unit: { root: "skills/npm" }, staged },
@@ -281,7 +296,7 @@ test("readReport: each way a scan leaves something unread is not checked", () =>
     [{ analysis_completeness: { entirely_uninspected_files: 2 } }, "2 file(s) were not inspected at all"],
     [{ analysis_completeness: { scope_exclusions: [{ path: "venv/", reason_code: "excluded_directory" }] } }, "`s/venv/` is outside SkillSpector's scope (excluded_directory)"],
     [{ analysis_completeness: { scope_exclusions: [{ path: "link.md", reason_code: "not_regular_file" }] } }, "`s/link.md` is outside SkillSpector's scope (not_regular_file)"],
-    [{ issues: [issue("AE5-1", "HIGH", "big.md", null, "Instruction-capable artifact exceeds whole-file semantic analysis limits")] }, "`s/big.md` is too large for the model to read whole"],
+    [{ issues: [issue("AE5", "HIGH", "big.md", 1, "Instruction-capable artifact exceeds whole-file semantic analysis limits")] }, "`s/big.md` is too large for the model to read whole"],
     [{ analysis_completeness: { ledger_exceptions: [{ outcome: "partial", phase: "content_cache", reason_code: "decode_error", path: "x.py", start_line: 3 }] } }, "`s/x.py`:3: decode_error"],
     [{ analysis_completeness: { analyzer_statuses: [] } }, "its semantic developer intent step did not run"],
     [{ analysis_completeness: { is_complete: false } }, "SkillSpector reports the scan incomplete, without saying where"],
