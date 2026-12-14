@@ -335,7 +335,12 @@ function skillsScan(o) {
         });
         if (r.error?.code === "ETIMEDOUT") error = "SkillSpector did not finish in the time the skills job has";
         else if (r.error) error = `SkillSpector could not start (${r.error.code || r.error.message})`;
-        else if (!existsSync(report)) error = `SkillSpector exited ${r.status} without a report: ${logSafe(String(r.stderr || "").trim().split("\n").slice(-3).join(" "))}`;
+        else if (!existsSync(report)) {
+          // The summary is public, and a traceback can quote the pull request's files: what
+          // SkillSpector printed goes to this job's log only.
+          error = `SkillSpector exited ${r.status} without a report; its output is in the skills job's log`;
+          console.log(`    SkillSpector's last lines: ${logSafe(String(r.stderr || "").trim().split("\n").slice(-3).join(" "))}`);
+        }
         console.log(`  ${unit.kind} ${logSafe(unit.root || ".")}: exit ${r.status ?? "-"} in ${Math.round((Date.now() - started) / 1000)} s`);
       }
       // SkillSpector's own reports, kept for a run by hand; the workflow does not ask for them.

@@ -48,6 +48,8 @@ const AGENT_DIRS = [".claude", ".cursor", ".gemini", ".codex", ".agents"];
 const GITHUB_DIRS = ["instructions", "prompts", "agents", "chatmodes", "skills", "hooks"];
 const AGENT_PATHS = [".github/copilot-instructions.md", ".vscode/mcp.json"];
 const PLUGIN_PARTS = ["skills", "agents", "commands", "hooks", ".claude-plugin"];
+// What a skill at the repository's top is made of, besides SKILL.md: the folders skills bundle.
+const TOP_SKILL_PARTS = ["scripts", "references", "assets"];
 
 // Trees SkillSpector skips, and .git. They are not copied, and a unit that has one says so.
 const SKIPPED_TREES = ["node_modules", "venv", ".venv", "__pycache__", ".tox", ".pytest_cache", ".git"];
@@ -87,14 +89,16 @@ export function planUnits({ changed, files, ignore = () => false }) {
     // A deleted file counts for the directory it leaves: taking a line out of a skill changes it.
     if (ignore(p)) continue;
     const parts = lower(p).split("/");
-    const skill = ancestors(p).find(skillAt);
+    // A skill or plugin at the repository's top is the repository: only its own parts count, and
+    // only they are copied, so a change to src/ plans nothing and src/ is never sent.
+    const skill = ancestors(p).find((d) => skillAt(d) && (d || TOP_SKILL_PARTS.includes(parts[0]) || parts.join("/") === "skill.md"));
     if (skill !== undefined) {
-      add(`skill:${skill}`, { root: skill, kind: "skill" }, p);
+      add(`skill:${skill}`, { root: skill, kind: "skill", ...(skill ? {} : { only: ["skill.md", ...TOP_SKILL_PARTS] }) }, p);
       continue;
     }
     const plugin = ancestors(p).find((d) => pluginAt(d) && PLUGIN_PARTS.includes(lower(p.slice(d ? d.length + 1 : 0)).split("/")[0]));
     if (plugin !== undefined) {
-      add(`plugin:${plugin}`, { root: plugin, kind: "plugin" }, p);
+      add(`plugin:${plugin}`, { root: plugin, kind: "plugin", ...(plugin ? {} : { only: [...PLUGIN_PARTS, ".mcp.json"] }) }, p);
       continue;
     }
     const segs = p.split("/");
@@ -284,6 +288,7 @@ export function stageUnit(repoDir, unit, dest) {
     }
     for (const n of names) {
       const r = rel ? `${rel}/${n}` : n;
+      if (!rel && unit.only && !unit.only.includes(lower(n))) continue;
       const st = lstatSync(path.join(base, r));
       if (st.isDirectory()) {
         if (SKIPPED_TREES.includes(lower(n))) out.skipped.push(`${r}/`);
@@ -414,6 +419,7 @@ export function readReport(report, { unit, staged, error, head = () => null }) {
     }
     for (const o of staged.other) notChecked.push(`${code(join(unit.root, o))} is not a regular file`);
     for (const n of staged.nested) notChecked.push(`${code(join(unit.root, n))} is a skill of its own, scanned only when this change touches it`);
+    if (unit.only) notChecked.push(`the rest of the repository is not read with it: a ${unit.kind} at the top is scanned as ${unit.only.map((x) => code(x)).join(", ")} only`);
     if (staged.tooLarge) notChecked.push(`the directory is over ${MAX_UNIT_BYTES / 1024 / 1024} MB, so it was not scanned`);
   }
   if (staged?.tooLarge) return { status: "unchecked", findings, notChecked, unresolved, media };
@@ -528,6 +534,21 @@ export function validResult(r) {
 // under the reviewer's name it must not ping anyone, open HTML, or make a link or an image.
 const light = (s) => String(s).replace(/</g, "&lt;").replace(/@(?=[A-Za-z0-9-])/g, "@\u200b");
 const URL_LIKE = /\b(?:https?:\/\/|www\.)[^\s<>`]+/gi;
+/**
+ * safe() on the text between code spans, which are kept as they are: a list item here is the skills
+ * job's own text around file names it put in code spans, and the names are the pull request's.
+ */
+export function safeOutsideCode(s) {
+  const t = String(s);
+  let out = "";
+  let last = 0;
+  for (const m of t.matchAll(/(`+)(?:(?!\1)[\s\S])*?\1(?!`)/g)) {
+    out += safe(t.slice(last, m.index)) + m[0];
+    last = m.index + m[0].length;
+  }
+  return out + safe(t.slice(last));
+}
+
 export function safe(s) {
   const t = scrubSecrets(s);
   let out = "";
@@ -607,10 +628,10 @@ export function renderSkills(plan, result, { status, inline = new Set() } = {}) 
     const counted = r.findings.length ? `${r.findings.length} finding(s) at HIGH or CRITICAL${r.findings.length - below.length ? `, ${r.findings.length - below.length} inline` : ""}` : "no finding at HIGH or CRITICAL";
     let line = `- ${name(u)}: ${counted}.`;
     if (r.status === "unchecked") {
-      const list = r.notChecked.slice(0, 8).map(light).join("; ") + (r.notChecked.length > 8 ? `; and ${r.notChecked.length - 8} more` : "");
+      const list = r.notChecked.slice(0, 8).map(safeOutsideCode).join("; ") + (r.notChecked.length > 8 ? `; and ${r.notChecked.length - 8} more` : "");
       line += ` **Not fully checked:** the model's check did not cover all of it: ${list}. Review that by hand.`;
     } else if (r.status === "partial") {
-      const some = (l, n) => l.slice(0, n).map(light).join(", ") + (l.length > n ? `, and ${l.length - n} more` : "");
+      const some = (l, n) => l.slice(0, n).map(safeOutsideCode).join(", ") + (l.length > n ? `, and ${l.length - n} more` : "");
       const media = r.media || [];
       const unresolved = r.unresolved || [];
       line += media.length ? ` The model read every other file in full; binary media, not read by the model: ${some(media, 6)}.` : " The model read every file in full.";

@@ -118,6 +118,30 @@ test("planUnits: a skill inside an agent directory is its own unit; an ignored f
   assert.deepEqual(units.map((u) => [u.kind, u.root]), [["skill", ".claude/skills/build"]]);
 });
 
+test("planUnits: a skill or plugin at the repository's top plans only its own parts, and copies only them", () => {
+  const files = ["SKILL.md", "scripts/run.sh", "src/app.js", ".github/workflows/ci.yml", "package-lock.json"];
+  assert.deepEqual(planUnits({ changed: ["src/app.js", ".github/workflows/ci.yml", "package-lock.json"], files }).units, []);
+  const { units } = planUnits({ changed: ["SKILL.md"], files });
+  assert.deepEqual(units.map((u) => [u.kind, u.root, u.only]), [["skill", "", ["skill.md", "scripts", "references", "assets"]]]);
+  const repo = tmp();
+  for (const f of files) put(repo, f);
+  const dest = path.join(tmp(), "skill");
+  const st = stageUnit(repo, units[0], dest);
+  assert.deepEqual(tree(dest).sort(), ["SKILL.md", "scripts/run.sh"]);
+  const r = readReport(report(), { unit: units[0], staged: st });
+  assert.equal(r.status, "unchecked");
+  assert.match(r.notChecked.join("\n"), /the rest of the repository is not read with it: a skill at the top is scanned as `skill\.md`, `scripts`, `references`, `assets` only/);
+  // A plugin at the top: its own parts, never src/.
+  const pfiles = [".claude-plugin/plugin.json", "agents/a.md", "src/app.js", ".mcp.json"];
+  const p = planUnits({ changed: ["agents/a.md"], files: pfiles }).units;
+  assert.deepEqual(p.map((u) => [u.kind, u.root]), [["plugin", ""]]);
+  const prepo = tmp();
+  for (const f of pfiles) put(prepo, f);
+  const pdest = path.join(tmp(), "skill");
+  stageUnit(prepo, p[0], pdest);
+  assert.deepEqual(tree(pdest).sort(), ["_.claude-plugin/plugin.json", "_.mcp.json", "agents/a.md"]);
+});
+
 test("planUnits: names are matched without regard to case, as on a case-insensitive checkout", () => {
   const { units } = planUnits({ changed: ["sub/claude.md", "Skills/x/notes.md"], files: ["sub/claude.md", "Skills/x/skill.md", "Skills/x/notes.md"] });
   assert.deepEqual(units.map((u) => [u.kind, u.root]), [["skill", "Skills/x"], ["files", "sub"]]);
@@ -493,6 +517,12 @@ test("renderSkills: what was not checked is said, in the two wordings, and nothi
   assert.match(out, /`d` \(skill\): \*\*not checked\.\*\* The skills job has no result for it\./);
   assert.match(out, /\*\*Not checked:\*\* `e` \(skill\)\. A pull request gets at most 8 directories scanned\./);
   assert.equal(renderSkills({ units: [], over: [] }, result), "");
+  // The lists come from another job's artifact: no HTML, mention or link, and file names in code
+  // spans are left as they are.
+  const hostile = renderSkills({ units: [{ root: "h", kind: "skill" }], over: [] }, validResult({ status: "ran", units: [{ root: "h", kind: "skill", status: "unchecked", findings: [], notChecked: ["</details> @octocat <img src=x> [click](https://evil.example.net)", "`h/a[1].md` is a link, not followed"] }] }));
+  assert.doesNotMatch(hostile, /<\/details>|<img|@octocat|(?<!\\)\[click/);
+  assert.ok(hostile.includes("(`https://evil.example.net`)"), hostile);
+  assert.ok(hostile.includes("`h/a[1].md` is a link, not followed"), hostile);
   for (const [status, why] of [["no-key", /no API key/], ["fork", /fork/], ["provider", /anthropic provider/], [undefined, /left no result/]]) {
     const o = renderSkills(plan, null, { status });
     assert.match(o, /\*\*Not checked:\*\*/);
@@ -617,7 +647,10 @@ test("skills-scan: no report is not checked, and a status that is not run writes
   assert.equal(r.status, 0, r.stderr);
   const u = JSON.parse(readFileSync(path.join(work, "skills.json"), "utf8")).units[0];
   assert.equal(u.status, "unchecked");
-  assert.match(u.notChecked[0], /^SkillSpector exited 3 without a report: boom$/);
+  // What SkillSpector printed can quote the pull request's files: the log has it, the result does not.
+  assert.equal(u.notChecked[0], "SkillSpector exited 3 without a report; its output is in the skills job's log");
+  assert.doesNotMatch(JSON.stringify(u), /boom/);
+  assert.match(r.stdout, /SkillSpector's last lines: boom/);
 
   const r2 = runCli(["skills-scan", "--plan", path.join(work, "plan.json"), "--status", "no-key", "--out", path.join(work, "s2.json")], { PATH: process.env.PATH });
   assert.equal(r2.status, 0, r2.stderr);

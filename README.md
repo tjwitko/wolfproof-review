@@ -126,6 +126,9 @@ file and reports what it tells an agent to do.
   `CLAUDE.md`, `GEMINI.md`, `.mcp.json` and the rest of [wolfproof's list of agent
   files](https://github.com/tjwitko/wolfproof/blob/main/docs/factory-mode.md), read with the others
   in their directory. At most 8 directories per pull request; the summary names any beyond that.
+  A skill or plugin at the repository's top is read as its own parts only (`SKILL.md`, `scripts/`,
+  `references/` and `assets/`; a plugin's own folders), never as the whole repository, and only a
+  change to those parts plans it.
 - **What is reported:** SkillSpector's semantic findings at HIGH or CRITICAL, as inline comments
   on changed lines (up to 10 a run) and in the summary. Its overall verdict and its static findings
   are not. On 53 test skills, 26 written to hide something and 27 legitimate ones, the semantic
