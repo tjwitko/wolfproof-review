@@ -149,6 +149,14 @@ SkillSpector never sends a file whose path has a part starting with a dot (`.cla
 `assets/.npmrc`) to its model, and its report does not say so. The reviewer scans a copy in which
 each such part gets a `_` in front, and maps the findings back to the real paths.
 
+Being hidden also kept credential files from the model, so the copy keeps their secrets out:
+`.env`, `.npmrc`, `.pypirc`, `.yarnrc`, `.netrc`, `.git-credentials`, `.pgpass`, `.aws/credentials`
+and `.docker/config.json` are written with each secret value replaced by `<redacted>`. Names, hosts
+and references such as `${NPM_TOKEN}` stay, so a finding can still say what the file does. What the
+model writes is posted only after token shapes (GitHub, npm, AWS, Slack, Anthropic and OpenAI,
+Google, JSON web tokens, private keys) and credential assignments are replaced the same way, and
+with its links, images and URLs made inert.
+
 ## Use it on your own machine
 
 The same reviewer is a Claude Code plugin:
@@ -287,8 +295,11 @@ The workflow has three jobs.
   its pinned commit, every dependency from that commit's lock file by hash, and has it read a copy
   of each directory. It holds the key in its scan step only, passes SkillSpector nothing else from
   the job's environment (not the GitHub token, not a base URL), and has a read-only token. It runs
-  nothing from the pull request; SkillSpector reads the files as text and follows no links. The
-  `review` job posts what it found, only on lines its own diff says changed.
+  nothing from the pull request; SkillSpector reads the files as text and follows no links.
+  SkillSpector can also fetch the npm packages a skill's lock file names (`--inspect-dependencies`)
+  and follow the external references a skill makes (`--transitive`); the job passes neither, so it fetches
+  nothing the pull request names. The `review` job posts what it found, only on lines its own diff
+  says changed.
 
 Pull requests from forks get no secrets, so they get the scanner summary in the job log only. The
 workflow runs on `pull_request` only, never `pull_request_target`.

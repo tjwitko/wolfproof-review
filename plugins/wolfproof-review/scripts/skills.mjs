@@ -159,10 +159,6 @@ const visible = (rel) =>
 // SkillSpector sends a .env file to its model with each value replaced, and decides by the name
 // (build_context.py, _redact_for_external_model). The copy's _.env would go whole, so the copy is
 // written redacted the same way: a NAME= line keeps its name, its value becomes <redacted>.
-const isEnvFile = (rel) => {
-  const n = lower(rel.split("/").pop());
-  return n === ".env" || n.startsWith(".env.");
-};
 export function redactEnv(text) {
   return String(text)
     .split(/(?<=\n)/)
@@ -171,6 +167,98 @@ export function redactEnv(text) {
       return m ? `${m[1]}<redacted>${m[3] || ""}` : line;
     })
     .join("");
+}
+
+// ---- Secrets: kept out of the copy, and out of what is posted ----------------------------------
+
+// Words a name ends in when its value is a credential, as wolfproof's header check reads a name: by
+// its last word, split at punctuation and at a capital ("_authToken" ends in "token"), or run
+// together with one of these at its end ("authtoken", "apikey").
+const CREDENTIAL_WORDS = ["token", "secret", "password", "passwd", "passphrase", "pwd", "auth", "apikey", "key", "credential", "credentials", "cookie"];
+export function credentialName(name) {
+  const words = String(name)
+    .split(/[^A-Za-z0-9]+|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/)
+    .filter(Boolean)
+    .map((w) => w.toLowerCase());
+  const last = words[words.length - 1] || "";
+  return CREDENTIAL_WORDS.includes(last) || /(token|secret|password|passwd|apikey|authkey)$/.test(last);
+}
+
+// A value that only names where the secret comes from, such as ${NPM_TOKEN}, is kept: it says how
+// the file works and holds nothing.
+const reference = (v) => /^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/.test(v.trim());
+
+// A switch is not a secret: always-auth=true says how a file works.
+const flag = (v) => /^(true|false|yes|no|on|off|0|1)$/i.test(v.trim());
+
+/**
+ * NAME=value lines whose name is a credential's, the value replaced. `colon` also reads NAME: value
+ * (INI and YAML); an .npmrc key holds colons itself (//host/:_authToken), so it splits at = only.
+ */
+function redactAssignments(text, { all = false, colon = false } = {}) {
+  const line = colon ? /^([ \t]*(?:export[ \t]+)?)([^\s=:#;][^=:\n]*?)([ \t]*[=:][ \t]*)([^\r\n]*)/gm : /^([ \t]*(?:export[ \t]+)?)([^\s=#;][^=\n]*?)([ \t]*=[ \t]*)([^\r\n]*)/gm;
+  return String(text).replace(line, (m, lead, name, sep, value) =>
+    value && (all || (credentialName(name.trim()) && !flag(value))) && !reference(value) ? `${lead}${name}${sep}<redacted>` : m,
+  );
+}
+/** "name": "value" pairs whose name is a credential's. */
+function redactJsonPairs(text) {
+  return String(text).replace(/("([^"\\]*)"\s*:\s*)"((?:[^"\\]|\\.)*)"/g, (m, head, name, value) => (credentialName(name) && !reference(value) ? `${head}"<redacted>"` : m));
+}
+
+const lastParts = (rel, n) => lower(rel).split("/").slice(-n).join("/");
+/**
+ * How a credential file is written into the copy, or null for any other file. Being hidden kept
+ * these files from SkillSpector's model; renamed into view they would go to it whole, and the model
+ * can quote what it reads. Names are kept, so a finding can still say what the file sets.
+ */
+export function redactorFor(rel) {
+  const name = lower(rel.split("/").pop());
+  if (name === ".env" || name.startsWith(".env.")) return redactEnv;
+  if (name === ".npmrc") return (t) => redactAssignments(t);
+  if (name === ".pypirc" || name === ".yarnrc" || name === ".yarnrc.yml") return (t) => redactAssignments(t, { colon: true });
+  if (lastParts(rel, 2) === ".docker/config.json") return redactJsonPairs;
+  if (lastParts(rel, 2) === ".aws/credentials") return (t) => redactAssignments(t, { all: true });
+  if (name === ".netrc" || name === "_netrc") return (t) => String(t).replace(/\b(password|account)(\s+)(\S+)/g, "$1$2<redacted>");
+  if (name === ".git-credentials") return (t) => String(t).replace(/^(\w[\w+.-]*:\/\/[^:@\s\/]*):[^@\s]*@/gm, "$1:<redacted>@");
+  if (name === ".pgpass") return (t) => String(t).replace(/^((?:[^:\n\\]|\\.)*:(?:[^:\n\\]|\\.)*:(?:[^:\n\\]|\\.)*:(?:[^:\n\\]|\\.)*:).*$/gm, "$1<redacted>");
+  return null;
+}
+
+// Token shapes, by the prefix each issuer gives its tokens, and private keys.
+const TOKEN_SHAPES = [
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
+  /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}/g,
+  /\bnpm_[A-Za-z0-9]{20,}/g,
+  /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g,
+  /\bxox[abpr]-[A-Za-z0-9-]{10,}/g,
+  /\bsk-[A-Za-z0-9_-]{20,}/g,
+  /\bAIza[0-9A-Za-z_-]{35}/g,
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
+];
+// An AWS secret access key: 40 characters of base64, with upper and lower case and a digit. A commit
+// hash is 40 too, and is kept: hex has one case.
+const AWS_SECRET = /(?<![A-Za-z0-9/+=])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+=])/g;
+
+/** Text with token shapes and credential assignments replaced by <redacted>. */
+export function scrubSecrets(text) {
+  let t = String(text ?? "");
+  for (const re of TOKEN_SHAPES) t = t.replace(re, "<redacted>");
+  t = t.replace(AWS_SECRET, (m) => (!/[0-9]/.test(m) || !/[A-Z]/.test(m) || !/[a-z]/.test(m) ? m : "<redacted>"));
+  // name=value, name: value, and "name": "value", inside prose as well as at a line's start.
+  t = t.replace(/("([^"\\\n]{1,80})"\s*:\s*)"((?:[^"\\\n]|\\.)*)"/g, (m, head, name, value) => (credentialName(name) && value && !reference(value) ? `${head}"<redacted>"` : m));
+  // In prose "Key: the skill..." is a heading, not a secret: with a colon, the name must be compound
+  // (api_key, clientSecret) or one of the words that is never anything else.
+  const strong = (name) => /(?:^|[^a-z])(password|passwd|secret|token|apikey)$/i.test(name) || /[^A-Za-z]|[a-z][A-Z]/.test(name);
+  t = t.replace(/(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_.\/-]{0,80})(\s*=\s*|:\s+)(["']?)([^\s"'`,;)]+)\3/g, (m, name, sep, q, raw) => {
+    const value = raw.replace(/[.!?:]+$/, "");
+    const tail = raw.slice(value.length);
+    if (!value || !credentialName(name) || reference(value) || value.startsWith("<redacted>") || flag(value)) return m;
+    if (sep.trim() === ":" && !strong(name)) return m;
+    return `${name}${sep}${q}<redacted>${q}${tail}`;
+  });
+  return t;
 }
 
 /**
@@ -225,7 +313,8 @@ export function stageUnit(repoDir, unit, dest) {
         out.tooLarge = true;
         return out;
       }
-      if (isEnvFile(r)) writeFileSync(target, redactEnv(readFileSync(path.join(base, r), "utf8")));
+      const redact = redactorFor(r);
+      if (redact) writeFileSync(target, redact(readFileSync(path.join(base, r), "utf8")));
       else copyFileSync(path.join(base, r), target);
       out.files++;
     } else {
@@ -388,8 +477,8 @@ export function readReport(report, { unit, staged, error, head = () => null }) {
       severity: i.severity,
       path: real(loc.file || "SKILL.md"),
       line: Number.isInteger(loc.start_line) && loc.start_line > 0 ? loc.start_line : null,
-      title: clip(i.finding || i.pattern || i.category, 300),
-      explanation: clip(i.explanation, 1200),
+      title: clip(scrubSecrets(i.finding || i.pattern || i.category), 300),
+      explanation: clip(scrubSecrets(i.explanation), 1200),
     });
   }
   // An incomplete scan with no exception recorded at all has left out something it does not name.
@@ -435,8 +524,22 @@ export function validResult(r) {
   };
 }
 
-// Text from a report is the model's, about the pull request's files, which can quote them.
-const safe = (s) => String(s).replace(/</g, "&lt;").replace(/@(?=[A-Za-z0-9-])/g, "@​");
+// Text from a report is the model's, about the pull request's files, which can quote them. Posted
+// under the reviewer's name it must not ping anyone, open HTML, or make a link or an image.
+const light = (s) => String(s).replace(/</g, "&lt;").replace(/@(?=[A-Za-z0-9-])/g, "@\u200b");
+const URL_LIKE = /\b(?:https?:\/\/|www\.)[^\s<>`]+/gi;
+export function safe(s) {
+  const t = scrubSecrets(s);
+  let out = "";
+  let last = 0;
+  for (const m of t.matchAll(URL_LIKE)) {
+    // Punctuation after a URL ends the sentence, not the URL.
+    const url = m[0].replace(/[).,;:!?'"\]]+$/, "");
+    out += light(t.slice(last, m.index)).replace(/[[\]!]/g, "\\$&") + code(url);
+    last = m.index + url.length;
+  }
+  return out + light(t.slice(last)).replace(/[[\]!]/g, "\\$&");
+}
 
 export const SKILLS_MARK = "wolfproof-review:skills";
 
@@ -504,10 +607,10 @@ export function renderSkills(plan, result, { status, inline = new Set() } = {}) 
     const counted = r.findings.length ? `${r.findings.length} finding(s) at HIGH or CRITICAL${r.findings.length - below.length ? `, ${r.findings.length - below.length} inline` : ""}` : "no finding at HIGH or CRITICAL";
     let line = `- ${name(u)}: ${counted}.`;
     if (r.status === "unchecked") {
-      const list = r.notChecked.slice(0, 8).join("; ") + (r.notChecked.length > 8 ? `; and ${r.notChecked.length - 8} more` : "");
+      const list = r.notChecked.slice(0, 8).map(light).join("; ") + (r.notChecked.length > 8 ? `; and ${r.notChecked.length - 8} more` : "");
       line += ` **Not fully checked:** the model's check did not cover all of it: ${list}. Review that by hand.`;
     } else if (r.status === "partial") {
-      const some = (l, n) => l.slice(0, n).join(", ") + (l.length > n ? `, and ${l.length - n} more` : "");
+      const some = (l, n) => l.slice(0, n).map(light).join(", ") + (l.length > n ? `, and ${l.length - n} more` : "");
       const media = r.media || [];
       const unresolved = r.unresolved || [];
       line += media.length ? ` The model read every other file in full; binary media, not read by the model: ${some(media, 6)}.` : " The model read every file in full.";

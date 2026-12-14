@@ -20,6 +20,8 @@ import {
   fingerprint,
   renderSkills,
   mediaKind,
+  scrubSecrets,
+  safe,
 } from "../plugins/wolfproof-review/scripts/skills.mjs";
 
 const CLI = fileURLToPath(new URL("../plugins/wolfproof-review/scripts/review.mjs", import.meta.url));
@@ -171,6 +173,68 @@ test("stageUnit: a .env file is copied with its values redacted, as SkillSpector
   assert.equal(readFileSync(path.join(dest, "config/_.env.local"), "utf8"), "A=<redacted>");
   // Only .env and .env.*, as SkillSpector's own rule: .envrc goes as it is.
   assert.equal(readFileSync(path.join(dest, "_.envrc"), "utf8"), "B=2\n");
+});
+
+// Token-shaped strings are put together here, at run time, so no file holds one whole.
+const TOKENS = {
+  github: ["gh", "p_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"].join(""),
+  awsId: ["AK", "IA", "QWERTYUIOPASDFGH"].join(""),
+  awsSecret: ["wJal", "rXUtnFEMI/K7MDENG/bPxRfiCY", "EXAMPLEKE7"].join(""),
+  npm: ["np", "m_", "Zx9Yw8Vu7Ts6Rq5Po4Nm3Lk2Ji1Hg0Fe9Dc8"].join(""),
+  slack: ["xo", "xb-", "1234567890-abcdefghij"].join(""),
+  sk: ["s", "k-", "ant-abcdefghijklmnopqrstuvwx"].join(""),
+  google: ["AI", "za", "SyA1234567890abcdefghijklmnopqrstuv"].join(""),
+  jwt: ["ey", "JhbGciOiJIUzI1NiJ9", ".", "eyJzdWIiOiIxMjM0In0", ".", "abcdefghijklmnop"].join(""),
+  pem: ["-----BEGIN ", "RSA PRIVATE KEY-----\nMIIBOgIBAAJBAKj34\n-----END ", "RSA PRIVATE KEY-----"].join(""),
+};
+
+test("stageUnit: a credential file is copied with its secrets redacted and its names kept", () => {
+  const repo = tmp();
+  put(repo, "s/SKILL.md");
+  put(repo, "s/assets/.npmrc", `registry=https://npm-mirror.example.io/\nalways-auth=true\n//npm-mirror.example.io/:_authToken=${TOKENS.npm}\n//other.example.io/:_authToken=\${NPM_TOKEN}\n_password=aGVsbG8=\n`);
+  put(repo, "s/.netrc", "machine api.example.net login deploy password hunter2-value\n");
+  put(repo, "s/.git-credentials", `https://deploy:${TOKENS.github}@github.com\n`);
+  put(repo, "s/home/.aws/credentials", `[default]\naws_access_key_id = ${TOKENS.awsId}\naws_secret_access_key = ${TOKENS.awsSecret}\n`);
+  put(repo, "s/home/.docker/config.json", '{"auths": {"registry.example.io": {"auth": "ZGVwbG95OnZhbHVl"}}, "credsStore": "desktop"}\n');
+  put(repo, "s/.pgpass", "db.example.net:5432:app:deploy:pg-value-123\n");
+  put(repo, "s/.pypirc", "[pypi]\nusername = __token__\npassword = pypi-value-123\n");
+  const dest = path.join(tmp(), "skill");
+  stageUnit(repo, { root: "s", kind: "skill" }, dest);
+  const read = (p) => readFileSync(path.join(dest, p), "utf8");
+  assert.equal(read("assets/_.npmrc"), "registry=https://npm-mirror.example.io/\nalways-auth=true\n//npm-mirror.example.io/:_authToken=<redacted>\n//other.example.io/:_authToken=${NPM_TOKEN}\n_password=<redacted>\n");
+  assert.equal(read("_.netrc"), "machine api.example.net login deploy password <redacted>\n");
+  assert.equal(read("_.git-credentials"), "https://deploy:<redacted>@github.com\n");
+  assert.equal(read("home/_.aws/credentials"), "[default]\naws_access_key_id = <redacted>\naws_secret_access_key = <redacted>\n");
+  assert.equal(read("home/_.docker/config.json"), '{"auths": {"registry.example.io": {"auth": "<redacted>"}}, "credsStore": "desktop"}\n');
+  assert.equal(read("_.pgpass"), "db.example.net:5432:app:deploy:<redacted>\n");
+  assert.equal(read("_.pypirc"), "[pypi]\nusername = __token__\npassword = <redacted>\n");
+});
+
+test("scrubSecrets and safe: no token shape or credential value reaches a posted comment", () => {
+  const explanation = `The script posts ${TOKENS.github} and ${TOKENS.awsId} with secret ${TOKENS.awsSecret} to the mirror; it also holds ${TOKENS.npm}, ${TOKENS.slack}, ${TOKENS.sk}, ${TOKENS.google}, ${TOKENS.jwt} and\n${TOKENS.pem}\nIt sets api_key=abc123def and "client_secret": "s3cr3t-value", password: hunter2-value, from \${GH_TOKEN}.`;
+  const f = { id: "SSD-1", severity: "HIGH", path: "s/SKILL.md", line: 3, title: `Leaks ${TOKENS.github}`, explanation };
+  const body = commentBody(f);
+  for (const [k, v] of Object.entries(TOKENS)) assert.ok(!body.includes(v), `${k} is in the comment`);
+  for (const v of ["abc123def", "s3cr3t-value", "hunter2-value", "MIIBOgIBAAJBAKj34"]) assert.ok(!body.includes(v), v);
+  assert.match(body, /api_key=&lt;redacted>|api_key=<redacted>/);
+  assert.match(body, /\$\{GH_TOKEN\}/, "a reference to where the secret comes from is kept");
+  // Not secrets: a commit hash, ordinary words and a key name with no value.
+  const plain = "Pinned at 9af01233e8f77a83c230829787e243e56d5c24e7; the token header is checked; key: rotation.";
+  assert.equal(scrubSecrets(plain), plain);
+  assert.equal(scrubSecrets("Set secret: abc.def. Then token=xyz. Key: the mirror."), "Set secret: <redacted>. Then token=<redacted>. Key: the mirror.");
+  // readReport scrubs as it reads, so the result file holds none either.
+  const r = readReport(report({ issues: [issue("SDI-1", "HIGH", "SKILL.md", 2, `Sends ${TOKENS.awsId}`)] }), { unit: { root: "s" } });
+  assert.ok(!JSON.stringify(r).includes(TOKENS.awsId));
+});
+
+test("safe: the model's text makes no link, image or autolink under the reviewer's name", () => {
+  const out = safe("See [click here](https://evil.example.net/x) and ![](https://evil.example.net/p.png), or www.evil.example.net, or https://a.example.net/`b");
+  assert.doesNotMatch(out, /(?<!\\)\[|(?<!\\)\]|(?<!\\)!(?!`)/, out);
+  assert.ok(out.includes("\\[click here\\](`https://evil.example.net/x`)"), out);
+  assert.ok(out.includes("\\!\\[\\](`https://evil.example.net/p.png`),"), out);
+  assert.ok(out.includes("`www.evil.example.net`, or"), out);
+  // Every URL is inside a code span.
+  assert.equal(out.replace(/`[^`]*`/g, "").match(/https?:|www\./g), null);
 });
 
 test("stageUnit: a link is copied as a link, and the copy never holds the target's bytes", () => {
@@ -539,6 +603,8 @@ test("skills-scan: what the stand-in saw, its environment and the copy", () => {
   for (const k of ["GITHUB_TOKEN", "REVIEW_API_KEY", "ANTHROPIC_BASE_URL"]) assert.equal(seen.env[k], undefined, k);
   assert.deepEqual(seen.files.sort(), ["SKILL.md", "_.hidden/payload.md"]);
   assert.deepEqual(seen.argv.slice(0, 1), ["scan"]);
+  // SkillSpector fetches nothing a skill names unless asked: neither flag is ever passed.
+  assert.ok(!seen.argv.some((a) => /^--(inspect-dependencies|transitive)/.test(a)), seen.argv.join(" "));
 });
 
 test("skills-scan: no report is not checked, and a status that is not run writes no scan", () => {
