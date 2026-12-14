@@ -21,6 +21,8 @@ import {
   renderSkills,
   mediaKind,
   scrubSecrets,
+  redactEnv,
+  redactorFor,
   safe,
 } from "../plugins/wolfproof-review/scripts/skills.mjs";
 
@@ -190,13 +192,50 @@ test("stageUnit: a .env file is copied with its values redacted, as SkillSpector
   put(repo, "s/SKILL.md");
   put(repo, "s/.env", "API_URL=https://api.example.net\nexport DEPLOY_VALUE=placeholder-123\r\n# a comment\nnot an assignment\n");
   put(repo, "s/config/.env.local", "A=1");
-  put(repo, "s/.envrc", "B=2\n");
+  put(repo, "s/.envrc", "B=2\nexport AWS_SECRET_ACCESS_KEY=placeholder-456\n");
   const dest = path.join(tmp(), "skill");
   stageUnit(repo, { root: "s", kind: "skill" }, dest);
   assert.equal(readFileSync(path.join(dest, "_.env"), "utf8"), "API_URL=<redacted>\nexport DEPLOY_VALUE=<redacted>\r\n# a comment\nnot an assignment\n");
   assert.equal(readFileSync(path.join(dest, "config/_.env.local"), "utf8"), "A=<redacted>");
-  // Only .env and .env.*, as SkillSpector's own rule: .envrc goes as it is.
-  assert.equal(readFileSync(path.join(dest, "_.envrc"), "utf8"), "B=2\n");
+  // direnv's .envrc is read the same way, though SkillSpector's own rule names only .env.
+  assert.equal(readFileSync(path.join(dest, "_.envrc"), "utf8"), "B=<redacted>\nexport AWS_SECRET_ACCESS_KEY=<redacted>\n");
+});
+
+test("redactorFor: each credential file's own redactor works without the scrub after it", () => {
+  const pw = ["pw", "-value", "-789"].join("");
+  assert.equal(redactorFor(".npmrc")(`registry=https://deploy:${pw}@r.example.net/\n_password=aGVsbG8=\nalways-auth=true\n`), "registry=https://deploy:<redacted>@r.example.net/\n_password=<redacted>\nalways-auth=true\n");
+  assert.equal(redactorFor("a/.pypirc")(`repository: https://deploy:${pw}@upload.example.net/\npassword: ${pw}\n`), "repository: https://deploy:<redacted>@upload.example.net/\npassword: <redacted>\n");
+  assert.equal(redactorFor(".yarnrc.yml")(`npmAuthIdent: "deploy:${pw}"\n`), "npmAuthIdent: <redacted>\n");
+  assert.equal(redactorFor("README.md"), null);
+});
+
+test("redactEnv: a quoted value over several lines is redacted to its closing quote, line for line", () => {
+  const key = ["-----BEGIN ", "PRIVATE KEY-----"].join("");
+  const end = ["-----END ", "PRIVATE KEY-----"].join("");
+  const text = `A=1\nKEY="${key}\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nbody2\n${end}"\nB='one\ntwo'\nC="say \\"hi\\"\nstill C"\nD="closed" # note\nE=5\n`;
+  assert.equal(redactEnv(text), "A=<redacted>\nKEY=<redacted>\n<redacted>\n<redacted>\n<redacted>\nB=<redacted>\n<redacted>\nC=<redacted>\n<redacted>\nD=<redacted>\nE=<redacted>\n");
+  // A quote closed on its own line does not swallow the next.
+  assert.equal(redactEnv('X="a"\nnot an assignment\n'), "X=<redacted>\nnot an assignment\n");
+});
+
+test("stageUnit: a file renamed into view is scrubbed of secrets, its structure kept, and a binary one copied as it is", () => {
+  const repo = tmp();
+  const gh = ["gh", "p_", "Zk3pQ9vLm2RtX8wNb4Hc", "aB3dE6gH9jK2mN5p"].join("");
+  put(repo, "s/SKILL.md");
+  put(repo, "s/.tool-config.yml", `name: helper\nendpoint: https://api.example.net/v1\nremote_access: ${gh}\nretries: 3\n`);
+  put(repo, "s/.cache/notes.md", `# Notes\n\nThe value is ${gh} for now.\n`);
+  const bin = Buffer.from([0x00, 0x01, 0x67, 0x68, 0x70, 0x5f, 0x00, 0xff]);
+  mkdirSync(path.join(repo, "s/.bin"), { recursive: true });
+  writeFileSync(path.join(repo, "s/.bin/blob"), bin);
+  put(repo, "s/visible.md", `left as it is: ${gh}\n`);
+  const dest = path.join(tmp(), "skill");
+  stageUnit(repo, { root: "s", kind: "skill" }, dest);
+  const read = (p) => readFileSync(path.join(dest, p), "utf8");
+  assert.equal(read("_.tool-config.yml"), "name: helper\nendpoint: https://api.example.net/v1\nremote_access: <redacted>\nretries: 3\n");
+  assert.equal(read("_.cache/notes.md"), "# Notes\n\nThe value is <redacted> for now.\n");
+  assert.ok(readFileSync(path.join(dest, "_.bin/blob")).equals(bin));
+  // A file SkillSpector would read anyway is left to it: only what renaming brings into view is scrubbed.
+  assert.equal(read("visible.md"), `left as it is: ${gh}\n`);
 });
 
 // Token-shaped strings are put together here, at run time, so no file holds one whole.
@@ -298,6 +337,10 @@ test("scrubSecrets: generic rules catch tokens no shape names, and keep hashes, 
     "enableAllProjectMcpServers: true automatically trusts every server",
     "benchmarks/2026-01-15T10-30-00/ and flags-negative-quantity/",
     // Under 20 characters, a run is not judged; a passphrase named in prose is a heading.
+    // A workflow: an Actions expression is a reference, and a name ending a line takes nothing from the next.
+    "REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}\nGITHUB_TOKEN: ${{ github.token }}",
+    "      ANTHROPIC_API_KEY:\n        description: The older name, still read when set.",
+    '{"Modules":[{"Key":"logs_bucket","Source":"./modules/storage"}]}',
     "build Zk3pQ9vLm2RtX8w finished", "https://example.net/builds/Zk3pQ9vLm2RtX8w/log", "Passphrase: required for the archive.",
   ];
   for (const t of kept) assert.equal(scrubSecrets(t), t, t);

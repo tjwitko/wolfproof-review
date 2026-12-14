@@ -164,13 +164,32 @@ const visible = (rel) =>
 // (build_context.py, _redact_for_external_model). The copy's _.env would go whole, so the copy is
 // written redacted the same way: a NAME= line keeps its name, its value becomes <redacted>.
 export function redactEnv(text) {
+  // A value that opens a quote and does not close it on its line (a PEM key, a JSON blob) runs on
+  // to its closing quote: each line of it becomes <redacted>, so line numbers still match.
+  let open = null;
   return String(text)
     .split(/(?<=\n)/)
     .map((line) => {
+      const eol = /\r?\n$/.exec(line)?.[0] || "";
+      if (open) {
+        if (closes(line.slice(0, line.length - eol.length), open, 0)) open = null;
+        return `<redacted>${eol}`;
+      }
       const m = /^(\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=)(.*?)(\r?\n)?$/.exec(line);
-      return m ? `${m[1]}<redacted>${m[3] || ""}` : line;
+      if (!m) return line;
+      const v = m[2].trimStart();
+      if ((v[0] === '"' || v[0] === "'") && !closes(v, v[0], 1)) open = v[0];
+      return `${m[1]}<redacted>${m[3] || ""}`;
     })
     .join("");
+}
+// Whether `s` holds an unescaped `q` at or after `from` (a single quote takes no escapes).
+function closes(s, q, from) {
+  for (let i = from; i < s.length; i++) {
+    if (q === '"' && s[i] === "\\") i++;
+    else if (s[i] === q) return true;
+  }
+  return false;
 }
 
 // ---- Secrets: kept out of the copy, and out of what is posted ----------------------------------
@@ -190,7 +209,8 @@ export function credentialName(name) {
 
 // A value that only names where the secret comes from, such as ${NPM_TOKEN}, is kept: it says how
 // the file works and holds nothing.
-const reference = (v) => /^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/.test(v.trim());
+// A GitHub Actions expression, ${{ secrets.X }}, names one too.
+const reference = (v) => /^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/.test(v.trim()) || v.trim().startsWith("${{");
 
 // A switch is not a secret: always-auth=true says how a file works.
 const flag = (v) => /^(true|false|yes|no|on|off|0|1)$/i.test(v.trim());
@@ -224,7 +244,7 @@ export function redactorFor(rel) {
 }
 function fileRedactor(rel) {
   const name = lower(rel.split("/").pop());
-  if (name === ".env" || name.startsWith(".env.")) return redactEnv;
+  if (name === ".env" || name.startsWith(".env.") || name === ".envrc") return redactEnv;
   // npm's and Yarn's `_auth` and `npmAuthIdent` hold user:password, so a name ending in ident counts.
   if (name === ".npmrc") return (t) => redactAssignments(t, { ident: true });
   if (name === ".pypirc" || name === ".yarnrc" || name === ".yarnrc.yml") return (t) => redactAssignments(t, { colon: true, ident: true });
@@ -318,8 +338,6 @@ export function scrubSecrets(text) {
   const encoded = (v) => /[0-9+\/=]/.test(v) || (v.slice(1).match(/[A-Z]/g) || []).length >= 2;
   t = t.replace(/\b(Bearer|Basic)(\s+)(?!<redacted>)([A-Za-z0-9._~+\/=-]{6,})/g, (m, scheme, sp, value) => (reference(value) || !encoded(value) ? m : `${scheme}${sp}<redacted>`));
   // A run with slashes is a path or a URL: each segment is judged on its own, so a webhook's
-  // secret segment goes and its host stays.
-  // NAME=value inside a run is judged as its parts too, so the name stays.
   // A dotted name, a path or a URL with two parts or more that hold words is judged part by part,
   // so a webhook's secret segment goes and its host stays, and a member chain in code is left
   // alone. Anything else (base64, a token with a period after it) is judged whole. NAME=value is
@@ -331,16 +349,18 @@ export function scrubSecrets(text) {
   };
   t = t.replace(TOKEN_RUN, (run) => run.split(/(=)/).map((side) => (side === "=" ? side : judge(side))).join(""));
   t = t.replace(AWS_SECRET, (m) => (m.split("/").every((seg) => seg === "" || wordish(seg)) || !/[0-9]/.test(m) || !/[A-Z]/.test(m) || !/[a-z]/.test(m) ? m : "<redacted>"));
+  // A word that is also ordinary code (key, auth, cookie, alone) needs a value that looks like one.
+  const weak = (name) => /^(key|auth|cookie|credentials?)$/i.test(name);
   // name=value, name: value, and "name": "value", inside prose as well as at a line's start.
-  t = t.replace(/("([^"\\\n]{1,80})"\s*:\s*)"((?:[^"\\\n]|\\.)*)"/g, (m, head, name, value) => (credentialName(name) && value && !reference(value) ? `${head}"<redacted>"` : m));
+  t = t.replace(/("([^"\\\n]{1,80})"\s*:\s*)"((?:[^"\\\n]|\\.)*)"/g, (m, head, name, value) =>
+    credentialName(name) && value && !reference(value) && !(weak(name) && !looksRandom(value)) ? `${head}"<redacted>"` : m,
+  );
   // In prose "Key: the skill..." is a heading, not a secret: with a colon, the name must be compound
   // (api_key, clientSecret) or one of the words that is never anything else.
   const strong = (name) => /(?:^|[^a-z])(password|passwd|secret|token|apikey)$/i.test(name) || /[^A-Za-z]|[a-z][A-Z]/.test(name);
-  // A word that is also ordinary code (key, auth, cookie, alone) needs a value that looks like one.
-  const weak = (name) => /^(key|auth|cookie|credentials?)$/i.test(name);
   // An unquoted value that is code: a call, a member, a lambda, a keyword.
   const code = (v) => /^\(|^[A-Za-z_$][A-Za-z0-9_$]*[.(]|^(lambda|function|new|await|None|null|undefined|nil)$/.test(v);
-  t = t.replace(/(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_.\/-]{0,80})(\s*(?<![=!<>])=(?!=)\s*|:\s+)(["']?)([^\s"'`,;)]+)\3/g, (m, name, sep, q, raw) => {
+  t = t.replace(/(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_.\/-]{0,80})([ \t]*(?<![=!<>])=(?!=)[ \t]*|:[ \t]+)(["']?)([^\s"'`,;)]+)\3/g, (m, name, sep, q, raw) => {
     const value = raw.replace(/[.!?:]+$/, "");
     const tail = raw.slice(value.length);
     if (!value || !credentialName(name) || reference(value) || value.startsWith("<redacted>") || flag(value)) return m;
@@ -407,8 +427,13 @@ export function stageUnit(repoDir, unit, dest) {
         out.tooLarge = true;
         return out;
       }
+      // A file renamed into view was hidden from the model, which can quote what it reads: its
+      // text goes through scrubSecrets, after its own redactor if it has one, so the model sees its
+      // structure and names but no secret values. Binary files are copied as they are.
       const redact = redactorFor(r);
-      if (redact) writeFileSync(target, redact(readFileSync(path.join(base, r), "utf8")));
+      const bytes = readFileSync(path.join(base, r));
+      if (v !== r && !bytes.includes(0)) writeFileSync(target, scrubSecrets(redact ? redact(bytes.toString("utf8")) : bytes.toString("utf8")));
+      else if (redact) writeFileSync(target, redact(bytes.toString("utf8")));
       else copyFileSync(path.join(base, r), target);
       out.files++;
     } else {

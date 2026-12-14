@@ -153,10 +153,12 @@ SkillSpector never sends a file whose path has a part starting with a dot (`.cla
 each such part gets a `_` in front, and maps the findings back to the real paths.
 
 Being hidden also kept credential files from the model, so the copy keeps their secrets out:
-`.env`, `.npmrc`, `.pypirc`, `.yarnrc`, `.netrc`, `.git-credentials`, `.pgpass`, `.aws/credentials`
-and `.docker/config.json` are written with each secret value replaced by `<redacted>`, including a
-password in a URL (`https://user:<redacted>@host`) on any line of them. Names, hosts
-and references such as `${NPM_TOKEN}` stay, so a finding can still say what the file does. What the
+`.env`, `.envrc`, `.npmrc`, `.pypirc`, `.yarnrc`, `.netrc`, `.git-credentials`, `.pgpass`,
+`.aws/credentials` and `.docker/config.json` are written with each secret value replaced by
+`<redacted>`, including a quoted value over several lines and a password in a URL
+(`https://user:<redacted>@host`) on any line of them. Every other text file the copy brings into
+view goes through the same scrubbing as a posted comment, below. Names, hosts and references such
+as `${NPM_TOKEN}` stay, so a finding can still say what the file does. What the
 model writes is posted only after secrets in it are replaced the same way: token shapes (GitHub,
 npm, AWS, Slack, Anthropic and OpenAI, Google, JSON web tokens, private keys), credential
 assignments, a URL's password and credential query values, `Bearer` and `Basic` credentials, and
