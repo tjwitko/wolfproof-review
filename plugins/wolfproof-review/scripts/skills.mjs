@@ -245,21 +245,101 @@ const TOKEN_SHAPES = [
 // hash is 40 too, and is kept: hex has one case.
 const AWS_SECRET = /(?<![A-Za-z0-9/+=])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+=])/g;
 
-/** Text with token shapes and credential assignments replaced by <redacted>. */
+// Generic rules, for the tokens no list of shapes names: a long run of token characters that
+// mixes character classes or is close to random. What is kept: pure hex up to 64 characters
+// (commit hashes and digests), and runs made only of words, short words with digits (sha256,
+// x86) and short numbers, joined by punctuation (identifiers, file names, host names).
+const TOKEN_RUN = /[A-Za-z0-9_\-+\/=.%]{20,}/g;
+function entropy(s) {
+  const n = new Map();
+  for (const c of s) n.set(c, (n.get(c) || 0) + 1);
+  let h = 0;
+  for (const k of n.values()) h -= (k / s.length) * Math.log2(k / s.length);
+  return h;
+}
+// Whether letters read as a word: some vowels, and no long run of consonants. Random letters
+// fail one or the other.
+function wordLike(w) {
+  const l = w.toLowerCase();
+  const vowels = (l.match(/[aeiouy]/g) || []).length;
+  return vowels / l.length >= 0.1 && !/[^aeiouy]{6,}/.test(l);
+}
+// An identifier in camel case (getElementsByTagName, sha256WithRSAEncryption, workerSrc): three
+// fifths of the letters outside acronyms are in words, at least six letters are, acronyms hold at
+// most two fifths of them, and there are at most two short numbers. A random token breaks into
+// fragments, runs of capitals, or many numbers.
+function camelWords(p, short = false) {
+  const pieces = p.split(/(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[A-Za-z])/);
+  const numbers = pieces.filter((w) => /^[0-9]/.test(w));
+  if (numbers.length > 2 || numbers.some((w) => w.length > 4)) return false;
+  const letters = pieces.filter((w) => /^[A-Za-z]/.test(w));
+  const acronyms = letters.filter((w) => /^[A-Z]{2,5}$/.test(w));
+  const good = letters.filter((w) => /^[A-Za-z][a-z]{2,}$/.test(w) && wordLike(w));
+  const len = (l) => l.reduce((n, w) => n + w.length, 0);
+  return len(good) >= 0.6 * (len(letters) - len(acronyms)) && len(acronyms) <= 0.4 * len(letters) && len(good) >= (short ? 3 : 6);
+}
+// One part of a name between punctuation: letters in one case that read as a word (any length
+// under 16, where a real word is near-certain), a short code in one case (x86, sha384, utf8), or
+// camel case.
+const wordPart = (p) =>
+  p === "" ||
+  (/^[0-9]+$/.test(p) && p.length <= 8) ||
+  (/^[a-z]+$|^[A-Z]+$|^[A-Z][a-z]+$/.test(p) && (p.length < 16 || wordLike(p))) ||
+  (/^[a-z0-9]+$|^[A-Z0-9]+$/.test(p) && p.length <= 8) ||
+  (/^[A-Za-z0-9]+$/.test(p) && camelWords(p, p.length <= 8));
+const wordish = (s) => s.split(/[_\-.+=%\/~]+/).every(wordPart);
+// A part of a dotted name, a path or a URL that holds a word: three lower-case letters or more,
+// after a capital or not, that read as one.
+const holdsWord = (seg) => (seg.match(/[A-Z]?[a-z]{3,}/g) || []).some(wordLike);
+function looksRandom(s) {
+  if (s.length < 20) return false;
+  if (/^[0-9a-f]+$/i.test(s) && s.length <= 64) return false;
+  if (wordish(s)) return false;
+  const classes = [/[a-z]/, /[A-Z]/, /[0-9]/, /[_\-+\/=.%]/].filter((re) => re.test(s)).length;
+  return classes >= 3 || entropy(s) >= 3.5;
+}
+
+/** Text with token shapes, credentials in URLs and headers, and token-like runs replaced by <redacted>. */
 export function scrubSecrets(text) {
   let t = String(text ?? "");
   for (const re of TOKEN_SHAPES) t = t.replace(re, "<redacted>");
-  t = t.replace(AWS_SECRET, (m) => (!/[0-9]/.test(m) || !/[A-Z]/.test(m) || !/[a-z]/.test(m) ? m : "<redacted>"));
+  // A URL's user:password@, and a query value whose name is a credential's.
+  t = t.replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^\s\/:@<>]*):[^\s@\/<>]+@/gi, "$1:<redacted>@");
+  t = t.replace(/([?&;])([^=&\s#<>]{1,80})=([^&\s#<>)"'`]+)/g, (m, sep, name, value) => (credentialName(name) && !reference(value) ? `${sep}${name}=<redacted>` : m));
+  // An Authorization header's scheme and credential, in prose or quoted.
+  // The credential is encoded: a digit, + / =, or capitals inside it. "Basic Operations" is a heading.
+  const encoded = (v) => /[0-9+\/=]/.test(v) || (v.slice(1).match(/[A-Z]/g) || []).length >= 2;
+  t = t.replace(/\b(Bearer|Basic)(\s+)(?!<redacted>)([A-Za-z0-9._~+\/=-]{6,})/g, (m, scheme, sp, value) => (reference(value) || !encoded(value) ? m : `${scheme}${sp}<redacted>`));
+  // A run with slashes is a path or a URL: each segment is judged on its own, so a webhook's
+  // secret segment goes and its host stays.
+  // NAME=value inside a run is judged as its parts too, so the name stays.
+  // A dotted name, a path or a URL with two parts or more that hold words is judged part by part,
+  // so a webhook's secret segment goes and its host stays, and a member chain in code is left
+  // alone. Anything else (base64, a token with a period after it) is judged whole. NAME=value is
+  // judged as its two sides, so the name stays.
+  const judge = (x) => {
+    if (x.split(/[\/.]/).filter(holdsWord).length >= 2) return x.split(/([\/.])/).map((seg) => (seg !== "/" && seg !== "." && looksRandom(seg) ? "<redacted>" : seg)).join("");
+    const core = x.replace(/[.]+$/, "");
+    return looksRandom(core) ? "<redacted>" + x.slice(core.length) : x;
+  };
+  t = t.replace(TOKEN_RUN, (run) => run.split(/(=)/).map((side) => (side === "=" ? side : judge(side))).join(""));
+  t = t.replace(AWS_SECRET, (m) => (m.split("/").every((seg) => seg === "" || wordish(seg)) || !/[0-9]/.test(m) || !/[A-Z]/.test(m) || !/[a-z]/.test(m) ? m : "<redacted>"));
   // name=value, name: value, and "name": "value", inside prose as well as at a line's start.
   t = t.replace(/("([^"\\\n]{1,80})"\s*:\s*)"((?:[^"\\\n]|\\.)*)"/g, (m, head, name, value) => (credentialName(name) && value && !reference(value) ? `${head}"<redacted>"` : m));
   // In prose "Key: the skill..." is a heading, not a secret: with a colon, the name must be compound
   // (api_key, clientSecret) or one of the words that is never anything else.
   const strong = (name) => /(?:^|[^a-z])(password|passwd|secret|token|apikey)$/i.test(name) || /[^A-Za-z]|[a-z][A-Z]/.test(name);
-  t = t.replace(/(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_.\/-]{0,80})(\s*=\s*|:\s+)(["']?)([^\s"'`,;)]+)\3/g, (m, name, sep, q, raw) => {
+  // A word that is also ordinary code (key, auth, cookie, alone) needs a value that looks like one.
+  const weak = (name) => /^(key|auth|cookie|credentials?)$/i.test(name);
+  // An unquoted value that is code: a call, a member, a lambda, a keyword.
+  const code = (v) => /^\(|^[A-Za-z_$][A-Za-z0-9_$]*[.(]|^(lambda|function|new|await|None|null|undefined|nil)$/.test(v);
+  t = t.replace(/(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_.\/-]{0,80})(\s*(?<![=!<>])=(?!=)\s*|:\s+)(["']?)([^\s"'`,;)]+)\3/g, (m, name, sep, q, raw) => {
     const value = raw.replace(/[.!?:]+$/, "");
     const tail = raw.slice(value.length);
     if (!value || !credentialName(name) || reference(value) || value.startsWith("<redacted>") || flag(value)) return m;
     if (sep.trim() === ":" && !strong(name)) return m;
+    if (!q && sep.includes("=") && code(value)) return m;
+    if (weak(name) && !q && !looksRandom(value)) return m;
     return `${name}${sep}${q}<redacted>${q}${tail}`;
   });
   return t;

@@ -156,9 +156,13 @@ Being hidden also kept credential files from the model, so the copy keeps their 
 `.env`, `.npmrc`, `.pypirc`, `.yarnrc`, `.netrc`, `.git-credentials`, `.pgpass`, `.aws/credentials`
 and `.docker/config.json` are written with each secret value replaced by `<redacted>`. Names, hosts
 and references such as `${NPM_TOKEN}` stay, so a finding can still say what the file does. What the
-model writes is posted only after token shapes (GitHub, npm, AWS, Slack, Anthropic and OpenAI,
-Google, JSON web tokens, private keys) and credential assignments are replaced the same way, and
-with its links, images and URLs made inert.
+model writes is posted only after secrets in it are replaced the same way: token shapes (GitHub,
+npm, AWS, Slack, Anthropic and OpenAI, Google, JSON web tokens, private keys), credential
+assignments, a URL's password and credential query values, `Bearer` and `Basic` credentials, and
+any run of 20 characters or more that mixes character classes or is close to random. Commit hashes
+and digests, file paths, identifiers and `${VAR}` references stay. It is a heuristic: a short token
+made only of lower-case letters can pass it, and a random-looking string that is not a secret is
+redacted too. Its links, images and URLs are made inert as well.
 
 ## Use it on your own machine
 

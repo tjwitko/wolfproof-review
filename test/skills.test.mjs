@@ -234,6 +234,57 @@ test("stageUnit: a credential file is copied with its secrets redacted and its n
   assert.equal(read("_.pypirc"), "[pypi]\nusername = __token__\npassword = <redacted>\n");
 });
 
+test("scrubSecrets: generic rules catch tokens no shape names, and keep hashes, paths, names and code", () => {
+  const j = (...p) => p.join("");
+  const leaks = {
+    stripe: j("sk", "_live_", "4eC39HqLyjWDarjtT1zdp7dc"),
+    gitlab: j("gl", "pat-", "xY7kPq2LmN9vR4tW8zQb"),
+    random: j("Zk3", "pQ9vLm", "2RtX8wNb", "4Hc"),
+    lower: j("q3j9x", "k2m8v", "p7w4z", "n1b6c"),
+    // Random capitals are not acronyms, and base64 with slashes is judged whole.
+    caps: j("YTRYEk47", "cCJPH4kP", "cuRt"),
+    base64: j("Kd9/pQ+v", "Lm2R/tX8w", "Nb4Hc/eY7"),
+    mixedLetters: j("UYpNMcMq", "QFMCuMFk", "VyYh"),
+    // Letters in one case with a long run of consonants are not a word.
+    lowerLetters: j("qzxwvtrk", "pmnbcdfg", "hjklsrtw", "zxcv"),
+    // Acronyms are at most two fifths of a name, and a name has at most two numbers.
+    acronyms: j("XKQZTRandom", "WPLMVToken", "QZXRT"),
+    numbers: j("ab12", "Random34", "Token56", "Value78"),
+    // A GitHub token is a shape, whatever its body looks like.
+    github: j("ghp_", "a".repeat(36)),
+  };
+  for (const [k, v] of Object.entries(leaks)) assert.equal(scrubSecrets(`it uses ${v} here`), "it uses <redacted> here", k);
+  // A URL's password and a credential's query value; the rest of the URL stays.
+  assert.equal(scrubSecrets(j("clone https://deploy", ":", "Pa55w0rdValue", "@git.example.net/repo.git")), "clone https://deploy:<redacted>@git.example.net/repo.git");
+  assert.equal(scrubSecrets(j("GET https://api.example.net/v1/items?page=2&access_token=", "abc", "def", "ghi")), "GET https://api.example.net/v1/items?page=2&access_token=<redacted>");
+  // An Authorization header in prose, both schemes.
+  assert.equal(scrubSecrets(j("sends Authorization: Bearer ", "q8Zr2LkV9mXp4TnW7bYc1Hd")), "sends Authorization: Bearer <redacted>");
+  assert.equal(scrubSecrets(j("Basic ", "dXNlcjpwYXNz")), "Basic <redacted>");
+  // A webhook: the secret segment goes, the host and the ids that are words and short codes stay.
+  assert.equal(scrubSecrets(j("posts to https://hooks.slack.com/services/T0ABC1234/B0DEF5678/", "aB3dE6gH9jK2mN5pQ8sT1vW4")), "posts to https://hooks.slack.com/services/T0ABC1234/B0DEF5678/<redacted>");
+  // A NAME=value run keeps its name.
+  assert.equal(scrubSecrets(j("SUM=", "Zk3pQ9vLm2RtX8wNb4Hc")), "SUM=<redacted>");
+  const kept = [
+    "commit 6c881ab0698e4e6ea235245f22832860544f17ba386442fe7e9d629f8cbedf87 and a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+    "see skills/document-parser/scripts/extract_tables_from_pdf.py and references/advanced_configuration.md",
+    "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing",
+    "reads ${GITHUB_TOKEN_FOR_RELEASES} from the environment, and $SERVICE_ACCOUNT_CREDENTIALS_PATH",
+    "### pypdf - Basic Operations", '"""Basic validation of a skill"""', "the Basic Multilingual Plane",
+    "rows.sort(key=lambda r: r[0])", "key = self._parse_id_value(durable_id, base=base)", "key = durable_id",
+    'if (e.key === "ArrowLeft") {', "const matchKey = (c) => c.name;", "Bearer authentication is described here",
+    "uses getAuthenticationHeaderValue and sha256WithRSAEncryption in x86_64-linux-gnu builds",
+    "python scripts/merge_runs.py unpacked/ and ppt/presentation.xml, then </current_description>",
+    'CO=~/work/.calibration-checkouts and "ISO-IEC29500-4_2016/shared-documentPropertiesExtended.xsd"',
+    "const tbody = document.getElementById('eval-body'); doneBtn.classList.add(\"ready\"); div.innerHTML.replace(x)",
+    "pdfjs.GlobalWorkerOptions.workerSrc = './pdf.worker.js'; alt = shape._element._nvXxPr.cNvPr.get('descr')",
+    "enableAllProjectMcpServers: true automatically trusts every server",
+    "benchmarks/2026-01-15T10-30-00/ and flags-negative-quantity/",
+    // Under 20 characters, a run is not judged; a passphrase named in prose is a heading.
+    "build Zk3pQ9vLm2RtX8w finished", "https://example.net/builds/Zk3pQ9vLm2RtX8w/log", "Passphrase: required for the archive.",
+  ];
+  for (const t of kept) assert.equal(scrubSecrets(t), t, t);
+});
+
 test("scrubSecrets and safe: no token shape or credential value reaches a posted comment", () => {
   const explanation = `The script posts ${TOKENS.github} and ${TOKENS.awsId} with secret ${TOKENS.awsSecret} to the mirror; it also holds ${TOKENS.npm}, ${TOKENS.slack}, ${TOKENS.sk}, ${TOKENS.google}, ${TOKENS.jwt} and\n${TOKENS.pem}\nIt sets api_key=abc123def and "client_secret": "s3cr3t-value", password: hunter2-value, from \${GH_TOKEN}.`;
   const f = { id: "SSD-1", severity: "HIGH", path: "s/SKILL.md", line: 3, title: `Leaks ${TOKENS.github}`, explanation };
