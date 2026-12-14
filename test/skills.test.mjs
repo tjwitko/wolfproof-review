@@ -209,6 +209,23 @@ test("redactorFor: each credential file's own redactor works without the scrub a
   assert.equal(redactorFor("README.md"), null);
 });
 
+test("stageUnit and scrubSecrets: a value that names its source is kept, and a password starting with $ is not", () => {
+  const pw = ["$up3r", "S3cr", "et"].join("");
+  const repo = tmp();
+  put(repo, "s/SKILL.md");
+  put(repo, "s/.npmrc", `_password=${pw}\n//r.example.net/:_authToken=\${NPM_TOKEN}\n//s.example.net/:_authToken=$NPM_TOKEN\n`);
+  put(repo, "s/.pypirc", `[pypi]\npassword: ${pw}\n`);
+  const dest = path.join(tmp(), "skill");
+  stageUnit(repo, { root: "s", kind: "skill" }, dest);
+  const read = (p) => readFileSync(path.join(dest, p), "utf8");
+  assert.equal(read("_.npmrc"), "_password=<redacted>\n//r.example.net/:_authToken=${NPM_TOKEN}\n//s.example.net/:_authToken=$NPM_TOKEN\n");
+  assert.equal(read("_.pypirc"), "[pypi]\npassword: <redacted>\n");
+  // An Actions expression is kept only when it is the whole value: a literal after it is a secret.
+  assert.equal(scrubSecrets("DB_PASSWORD=${{ secrets.DB }}abc"), "DB_PASSWORD=<redacted>");
+  assert.equal(scrubSecrets("DB_PASSWORD: ${{ secrets.DB }} and more"), "DB_PASSWORD: ${{ secrets.DB }} and more");
+  assert.equal(scrubSecrets(`api_password=${pw}`), "api_password=<redacted>");
+});
+
 test("redactEnv: a quoted value over several lines is redacted to its closing quote, line for line", () => {
   const key = ["-----BEGIN ", "PRIVATE KEY-----"].join("");
   const end = ["-----END ", "PRIVATE KEY-----"].join("");

@@ -209,8 +209,9 @@ export function credentialName(name) {
 
 // A value that only names where the secret comes from, such as ${NPM_TOKEN}, is kept: it says how
 // the file works and holds nothing.
-// A GitHub Actions expression, ${{ secrets.X }}, names one too.
-const reference = (v) => /^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/.test(v.trim()) || v.trim().startsWith("${{");
+// So does a bare $NAME in capitals, and a GitHub Actions expression, ${{ secrets.X }}, that is the
+// whole value. $up3rS3cret is a password that starts with $, and ${{ x }}abc holds a literal.
+const reference = (v) => /^(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Z_][A-Z0-9_]*|\$\{\{[^}\n]*\}\})$/.test(v.trim());
 
 // A switch is not a secret: always-auth=true says how a file works.
 const flag = (v) => /^(true|false|yes|no|on|off|0|1)$/i.test(v.trim());
@@ -360,7 +361,7 @@ export function scrubSecrets(text) {
   const strong = (name) => /(?:^|[^a-z])(password|passwd|secret|token|apikey)$/i.test(name) || /[^A-Za-z]|[a-z][A-Z]/.test(name);
   // An unquoted value that is code: a call, a member, a lambda, a keyword.
   const code = (v) => /^\(|^[A-Za-z_$][A-Za-z0-9_$]*[.(]|^(lambda|function|new|await|None|null|undefined|nil)$/.test(v);
-  t = t.replace(/(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_.\/-]{0,80})([ \t]*(?<![=!<>])=(?!=)[ \t]*|:[ \t]+)(["']?)([^\s"'`,;)]+)\3/g, (m, name, sep, q, raw) => {
+  t = t.replace(/(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_.\/-]{0,80})([ \t]*(?<![=!<>])=(?!=)[ \t]*|:[ \t]+)(["']?)(\$\{\{[^}\n]*\}\}[^\s"'`,;)]*|[^\s"'`,;)]+)\3/g, (m, name, sep, q, raw) => {
     const value = raw.replace(/[.!?:]+$/, "");
     const tail = raw.slice(value.length);
     if (!value || !credentialName(name) || reference(value) || value.startsWith("<redacted>") || flag(value)) return m;
