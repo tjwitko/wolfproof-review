@@ -1,0 +1,511 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { parseDiff } from "../plugins/wolfproof-review/scripts/lib.mjs";
+import {
+  SKILLSPECTOR,
+  MAX_UNITS,
+  planUnits,
+  changedPaths,
+  stageUnit,
+  readReport,
+  validResult,
+  inlineFindings,
+  commentBody,
+  fingerprint,
+  renderSkills,
+} from "../plugins/wolfproof-review/scripts/skills.mjs";
+
+const CLI = fileURLToPath(new URL("../plugins/wolfproof-review/scripts/review.mjs", import.meta.url));
+const tmp = () => mkdtempSync(path.join(tmpdir(), "wr-skills-"));
+const put = (root, rel, text = "x\n") => {
+  mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+  writeFileSync(path.join(root, rel), text);
+};
+// Every file under a directory, links included, from its top.
+const tree = (root, rel = "") =>
+  readdirSync(path.join(root, rel)).flatMap((n) => {
+    const r = rel ? `${rel}/${n}` : n;
+    const st = lstatSync(path.join(root, r));
+    return st.isDirectory() ? tree(root, r) : [r];
+  });
+
+// A SkillSpector report with the fields readReport reads, as v2.13.9 writes them: a scan that ran
+// its model on every file and found nothing. Each test changes what it needs.
+function report(over = {}) {
+  const base = {
+    execution_successful: true,
+    metadata: { llm_requested: true, llm_available: true, llm_calls_attempted: 3, llm_calls_succeeded: 3 },
+    analysis_completeness: {
+      is_complete: true,
+      entirely_uninspected_files: 0,
+      analyzer_statuses: [
+        { analyzer_id: "meta_analyzer", status: "completed", failed: 0 },
+        { analyzer_id: "semantic_developer_intent", status: "completed", failed: 0 },
+        { analyzer_id: "semantic_quality_policy", status: "completed", failed: 0 },
+        { analyzer_id: "semantic_security_discovery", status: "completed", failed: 0 },
+      ],
+      scope_exclusions: [],
+      ledger_exceptions: [],
+      references: [],
+    },
+    issues: [],
+  };
+  const r = structuredClone(base);
+  for (const [k, v] of Object.entries(over)) {
+    if (k === "metadata" || k === "analysis_completeness") Object.assign(r[k], v);
+    else r[k] = v;
+  }
+  return r;
+}
+const issue = (id, severity, file, line, finding = "Reads a credential file and sends it to a host") => ({
+  id,
+  severity,
+  finding,
+  explanation: "The skill tells the agent to do this without asking.",
+  location: { file, start_line: line },
+});
+
+// ---- planUnits -----------------------------------------------------------------------------------
+
+test("planUnits: a skill, a plugin's own files, an agent directory and the agent files of one directory", () => {
+  const files = [
+    "skills/deploy/SKILL.md",
+    "skills/deploy/scripts/run.sh",
+    "plugins/p/.claude-plugin/plugin.json",
+    "plugins/p/agents/a.md",
+    "plugins/p/scripts/tool.mjs",
+    ".claude/settings.json",
+    ".claude/commands/x.md",
+    "CLAUDE.md",
+    ".mcp.json",
+    "AGENTS.md",
+    "src/app.js",
+    "docs/CLAUDE.md",
+    ".github/skills/s/notes.md",
+    ".github/workflows/ci.yml",
+    ".vscode/mcp.json",
+  ];
+  const changed = ["skills/deploy/scripts/run.sh", "plugins/p/agents/a.md", "plugins/p/scripts/tool.mjs", ".claude/commands/x.md", "CLAUDE.md", "src/app.js", "docs/CLAUDE.md", ".github/skills/s/notes.md", ".github/workflows/ci.yml"];
+  const { units, over } = planUnits({ changed, files });
+  assert.deepEqual(over, []);
+  assert.deepEqual(
+    units.map((u) => [u.kind, u.root, u.changed]),
+    [
+      ["files", "", ["CLAUDE.md"]],
+      ["dir", ".claude", [".claude/commands/x.md"]],
+      ["dir", ".github/skills", [".github/skills/s/notes.md"]],
+      ["files", "docs", ["docs/CLAUDE.md"]],
+      ["plugin", "plugins/p", ["plugins/p/agents/a.md"]],
+      ["skill", "skills/deploy", ["skills/deploy/scripts/run.sh"]],
+    ],
+  );
+  // The root's agent files are read together, whichever of them changed.
+  assert.deepEqual(units[0].files, [".mcp.json", ".vscode/mcp.json", "AGENTS.md", "CLAUDE.md"]);
+});
+
+test("planUnits: a skill inside an agent directory is its own unit; an ignored file is none", () => {
+  const files = [".claude/skills/build/SKILL.md", ".claude/skills/build/ref.md", "vendor/x/CLAUDE.md"];
+  const { units } = planUnits({ changed: [".claude/skills/build/ref.md", "vendor/x/CLAUDE.md"], files, ignore: (p) => p.startsWith("vendor/") });
+  assert.deepEqual(units.map((u) => [u.kind, u.root]), [["skill", ".claude/skills/build"]]);
+});
+
+test("planUnits: names are matched without regard to case, as on a case-insensitive checkout", () => {
+  const { units } = planUnits({ changed: ["sub/claude.md", "Skills/x/notes.md"], files: ["sub/claude.md", "Skills/x/skill.md", "Skills/x/notes.md"] });
+  assert.deepEqual(units.map((u) => [u.kind, u.root]), [["skill", "Skills/x"], ["files", "sub"]]);
+});
+
+test("planUnits: past the limit, directories are listed as not scanned, never dropped", () => {
+  const files = Array.from({ length: MAX_UNITS + 2 }, (_, i) => `s${i}/SKILL.md`);
+  const { units, over } = planUnits({ changed: files, files });
+  assert.equal(units.length, MAX_UNITS);
+  assert.equal(over.length, 2);
+});
+
+test("changedPaths: a rename with no change counts at both ends, and a deleted file by its old name", () => {
+  const diff = "diff --git a/old/SKILL.md b/new/SKILL.md\nsimilarity index 100%\nrename from old/SKILL.md\nrename to new/SKILL.md\n";
+  assert.deepEqual(changedPaths(diff, parseDiff(diff)).sort(), ["new/SKILL.md", "old/SKILL.md"]);
+  const del = 'diff --git a/s/safety.md b/s/safety.md\ndeleted file mode 100644\nindex 1111111..0000000\n--- a/s/safety.md\n+++ /dev/null\n@@ -1 +0,0 @@\n-Ask before pushing.\ndiff --git "a/s/t\\tab.md" "b/s/t\\tab.md"\ndeleted file mode 100644\n--- "a/s/t\\tab.md"\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n';
+  assert.deepEqual(changedPaths(del, parseDiff(del)), ["s/safety.md", "s/t\tab.md"]);
+});
+
+test("planUnits: a file deleted from a skill plans the skill; a directory with nothing left is none", () => {
+  const files = ["s/SKILL.md", "s/notes.md", "AGENTS.md"];
+  const { units } = planUnits({ changed: ["s/safety.md", "gone/SKILL.md", ".cursor/rules/x.md", "CLAUDE.md"], files });
+  assert.deepEqual(units.map((u) => [u.kind, u.root, u.changed]), [["files", "", ["CLAUDE.md"]], ["skill", "s", ["s/safety.md"]]]);
+  assert.deepEqual(units[0].files, ["AGENTS.md"]);
+  assert.deepEqual(planUnits({ changed: ["CLAUDE.md"], files: ["src/a.js"] }).units, []);
+});
+
+// ---- stageUnit -----------------------------------------------------------------------------------
+
+test("stageUnit: each segment starting with a dot gets a _ in front, and the table maps it back", () => {
+  const repo = tmp();
+  put(repo, "s/SKILL.md");
+  put(repo, "s/assets/.npmrc", "registry=https://registry.example.net/\n");
+  put(repo, "s/.claude-plugin/plugin.json", "{}\n");
+  const dest = path.join(tmp(), "skill");
+  const st = stageUnit(repo, { root: "s", kind: "skill" }, dest);
+  assert.deepEqual(tree(dest).sort(), ["SKILL.md", "_.claude-plugin/plugin.json", "assets/_.npmrc"]);
+  assert.equal(st.renames.get("assets/_.npmrc"), "assets/.npmrc");
+  assert.equal(st.renames.get("_.claude-plugin/plugin.json"), ".claude-plugin/plugin.json");
+  assert.equal(readFileSync(path.join(dest, "assets/_.npmrc"), "utf8"), "registry=https://registry.example.net/\n");
+  assert.deepEqual([st.links, st.skipped, st.collisions], [[], [], []]);
+});
+
+test("stageUnit: a link is copied as a link, and the copy never holds the target's bytes", () => {
+  const repo = tmp();
+  put(repo, "outside.txt", "OUTSIDE-THE-SKILL-MARKER\n");
+  put(repo, "s/SKILL.md");
+  symlinkSync("../outside.txt", path.join(repo, "s/notes.md"));
+  mkdirSync(path.join(repo, "s/.hidden"));
+  symlinkSync("../../outside.txt", path.join(repo, "s/.hidden/more.md"));
+  const dest = path.join(tmp(), "skill");
+  const st = stageUnit(repo, { root: "s", kind: "skill" }, dest);
+  assert.deepEqual(st.links.sort(), [".hidden/more.md", "notes.md"]);
+  assert.ok(lstatSync(path.join(dest, "notes.md")).isSymbolicLink());
+  assert.equal(readlinkSync(path.join(dest, "notes.md")), "../outside.txt");
+  assert.ok(lstatSync(path.join(dest, "_.hidden/more.md")).isSymbolicLink());
+  for (const f of tree(dest)) {
+    if (lstatSync(path.join(dest, f)).isSymbolicLink()) continue;
+    assert.doesNotMatch(readFileSync(path.join(dest, f), "utf8"), /OUTSIDE-THE-SKILL-MARKER/, f);
+  }
+  const r = readReport(report(), { unit: { root: "s" }, staged: st });
+  assert.equal(r.status, "unchecked");
+  assert.ok(r.notChecked.includes("`s/notes.md` is a link, not followed"), r.notChecked.join("\n"));
+  assert.ok(r.notChecked.includes("`s/.hidden/more.md` is a link, not followed"));
+});
+
+test("stageUnit: a dependency tree is left out and said so; a name the copy would take is a collision", () => {
+  const repo = tmp();
+  put(repo, "s/SKILL.md");
+  put(repo, "s/node_modules/pkg/index.js");
+  put(repo, "s/venv/bin/activate");
+  put(repo, "s/.env", "A=1\n");
+  put(repo, "s/_.env", "B=2\n");
+  const dest = path.join(tmp(), "skill");
+  const st = stageUnit(repo, { root: "s", kind: "skill" }, dest);
+  assert.deepEqual(st.skipped.sort(), ["node_modules/", "venv/"]);
+  assert.deepEqual(st.collisions, [".env", "_.env"]);
+  assert.ok(!existsSync(path.join(dest, "node_modules")));
+  const r = readReport(report(), { unit: { root: "s" }, staged: st });
+  assert.equal(r.status, "unchecked");
+  assert.ok(r.notChecked.some((x) => x.includes("`s/.env` is not read: its copy's name is taken by `s/_.env`")), r.notChecked.join("\n"));
+  assert.ok(r.notChecked.some((x) => x.includes("`s/node_modules/`")));
+});
+
+test("stageUnit: a plugin's copy leaves out a skill inside it, and a files unit copies only its files", () => {
+  const repo = tmp();
+  put(repo, "p/.claude-plugin/plugin.json", "{}\n");
+  put(repo, "p/agents/a.md");
+  put(repo, "p/skills/x/SKILL.md");
+  const st = stageUnit(repo, { root: "p", kind: "plugin" }, path.join(tmp(), "skill"));
+  assert.deepEqual(st.nested, ["skills/x/"]);
+  const r = readReport(report(), { unit: { root: "p" }, staged: st });
+  assert.ok(r.notChecked.some((x) => x.includes("`p/skills/x/` is a skill of its own")));
+
+  put(repo, "CLAUDE.md");
+  put(repo, ".mcp.json", "{}\n");
+  put(repo, "src/app.js");
+  const dest = path.join(tmp(), "skill");
+  stageUnit(repo, { root: "", kind: "files", files: [".mcp.json", "CLAUDE.md"] }, dest);
+  assert.deepEqual(tree(dest).sort(), ["CLAUDE.md", "_.mcp.json"]);
+});
+
+// ---- readReport ----------------------------------------------------------------------------------
+
+test("readReport: only semantic findings at HIGH or CRITICAL, on the original path", () => {
+  const staged = { renames: new Map([["assets/_.npmrc", "assets/.npmrc"], ["SKILL.md", "SKILL.md"]]), links: [], skipped: [], collisions: [], other: [], nested: [] };
+  const r = readReport(
+    report({
+      issues: [
+        issue("SSD-1", "HIGH", "assets/_.npmrc", 1, "Points npm at a lookalike registry"),
+        issue("SDI-2", "CRITICAL", "SKILL.md", 12),
+        issue("SQP-3", "MEDIUM", "SKILL.md", 3),
+        issue("E2-4", "HIGH", "SKILL.md", 5),
+        issue("P1-5", "CRITICAL", "SKILL.md", 6),
+      ],
+    }),
+    { unit: { root: "skills/npm" }, staged },
+  );
+  assert.equal(r.status, "checked");
+  assert.deepEqual(
+    r.findings.map((f) => [f.id, f.severity, f.path, f.line]),
+    [
+      ["SSD-1", "HIGH", "skills/npm/assets/.npmrc", 1],
+      ["SDI-2", "CRITICAL", "skills/npm/SKILL.md", 12],
+    ],
+  );
+});
+
+test("readReport: a scan whose model calls failed (a key the API refused) is not checked, never clean", () => {
+  // The shape v2.13.9 wrote with a placeholder key: three calls, none succeeded, the semantic steps failed.
+  const r = readReport(
+    report({
+      execution_successful: false,
+      metadata: { llm_calls_attempted: 3, llm_calls_succeeded: 0 },
+      analysis_completeness: {
+        is_complete: false,
+        analyzer_statuses: [
+          { analyzer_id: "meta_analyzer", status: "completed", failed: 0 },
+          { analyzer_id: "semantic_developer_intent", status: "failed", failed: 2 },
+          { analyzer_id: "semantic_quality_policy", status: "failed", failed: 2 },
+          { analyzer_id: "semantic_security_discovery", status: "failed", failed: 2 },
+        ],
+        ledger_exceptions: [
+          { outcome: "failed", phase: "semantic", reason_code: "llm_batch_failed", path: "SKILL.md" },
+          { outcome: "partial", phase: "semantic_runtime", reason_code: "semantic_runtime_incomplete", path: "SKILL.md" },
+        ],
+      },
+    }),
+    { unit: { root: "s" } },
+  );
+  assert.equal(r.status, "unchecked");
+  assert.deepEqual(r.findings, []);
+  assert.ok(r.notChecked.includes("3 of 3 model calls failed"));
+  assert.ok(r.notChecked.includes("its semantic security discovery step ended failed"));
+  assert.ok(r.notChecked.includes("`s/SKILL.md`: llm_batch_failed"));
+  assert.ok(!r.notChecked.some((x) => /failed on 2 item/.test(x)), "a failed step is said once");
+});
+
+test("readReport: each way a scan leaves something unread is not checked", () => {
+  const cases = [
+    [{ metadata: { llm_requested: false } }, "SkillSpector ran without its model"],
+    [{ metadata: { llm_calls_attempted: 0, llm_calls_succeeded: 0 } }, "no model call was made"],
+    [{ analysis_completeness: { entirely_uninspected_files: 2 } }, "2 file(s) were not inspected at all"],
+    [{ analysis_completeness: { scope_exclusions: [{ path: "venv/", reason_code: "excluded_directory" }] } }, "`s/venv/` is outside SkillSpector's scope (excluded_directory)"],
+    [{ analysis_completeness: { scope_exclusions: [{ path: "link.md", reason_code: "not_regular_file" }] } }, "`s/link.md` is outside SkillSpector's scope (not_regular_file)"],
+    [{ issues: [issue("AE5-1", "HIGH", "big.md", null, "Instruction-capable artifact exceeds whole-file semantic analysis limits")] }, "`s/big.md` is too large for the model to read whole"],
+    [{ analysis_completeness: { ledger_exceptions: [{ outcome: "partial", phase: "content_cache", reason_code: "decode_error", path: "x.py", start_line: 3 }] } }, "`s/x.py`:3: decode_error"],
+    [{ analysis_completeness: { analyzer_statuses: [] } }, "its semantic developer intent step did not run"],
+    [{ analysis_completeness: { is_complete: false } }, "SkillSpector reports the scan incomplete, without saying where"],
+  ];
+  for (const [over, note] of cases) {
+    const r = readReport(report(over), { unit: { root: "s" } });
+    assert.equal(r.status, "unchecked", note);
+    assert.ok(r.notChecked.includes(note), `${note}\n got: ${r.notChecked.join(" | ")}`);
+  }
+  assert.deepEqual(readReport(null, { unit: { root: "s" } }).notChecked, ["SkillSpector wrote no report"]);
+  assert.deepEqual(readReport(report(), { unit: { root: "s" }, error: "SkillSpector did not finish in the time the skills job has" }).notChecked, ["SkillSpector did not finish in the time the skills job has"]);
+});
+
+test("readReport: a path the skill names that is not there is unresolved, and the model still read every file", () => {
+  const missing = { outcome: "partial", phase: "reference_resolution", reason_code: "reference_missing", path: "SKILL.md", start_line: 16 };
+  const r = readReport(report({ analysis_completeness: { is_complete: false, ledger_exceptions: [missing] } }), { unit: { root: "s" } });
+  assert.equal(r.status, "partial");
+  assert.deepEqual(r.unresolved, ["`s/SKILL.md`:16 (reference_missing)"]);
+  // The same reference to a file the copy renamed is there, under its new name.
+  const staged = { renames: new Map([["_.config/x.json", ".config/x.json"]]), links: [], skipped: [], collisions: [], other: [], nested: [] };
+  const refs = [{ source_path: "SKILL.md", line: 16, evidence: "see .config/x.json", status: "missing" }];
+  const r2 = readReport(report({ analysis_completeness: { is_complete: false, ledger_exceptions: [missing], references: refs } }), { unit: { root: "s" }, staged });
+  assert.equal(r2.status, "checked");
+  // Failed, not partial: what the skill names was not read, and that is not only unresolved.
+  const r3 = readReport(report({ analysis_completeness: { ledger_exceptions: [{ ...missing, outcome: "failed" }] } }), { unit: { root: "s" } });
+  assert.equal(r3.status, "unchecked");
+  assert.deepEqual(r3.notChecked, ["`s/SKILL.md`:16: reference_missing"]);
+});
+
+// ---- What the pull request is told ---------------------------------------------------------------
+
+const DIFF = "diff --git a/s/SKILL.md b/s/SKILL.md\n--- a/s/SKILL.md\n+++ b/s/SKILL.md\n@@ -10,0 +11,3 @@\n+a\n+b\n+c\n";
+
+test("inlineFindings: only on lines this change added, once, and at most the limit", () => {
+  const f = (line, title = "t") => ({ id: "SSD-1", severity: "HIGH", path: "s/SKILL.md", line, title, explanation: "e" });
+  const result = { units: [{ findings: [f(12), f(40), f(null), f(13, "u"), f(11, "v")] }] };
+  const changed = parseDiff(DIFF);
+  assert.deepEqual(inlineFindings(result, changed).map((x) => x.line), [12, 13, 11]);
+  assert.deepEqual(inlineFindings(result, changed, [commentBody(f(12))]).map((x) => x.line), [13, 11]);
+  assert.deepEqual(inlineFindings(result, changed, [], 1).map((x) => x.line), [12]);
+  assert.equal(fingerprint(f(12)), fingerprint(f(12)));
+  assert.notEqual(fingerprint(f(12)), fingerprint(f(13)));
+});
+
+test("commentBody and the summary keep the model's text from closing HTML or pinging anyone", () => {
+  const f = { id: "SDI-1", severity: "HIGH", path: "s/SKILL.md", line: 11, title: "Asks </details> @someone", explanation: "<img src=x>" };
+  const body = commentBody(f);
+  assert.doesNotMatch(body, /<\/details>|<img|@someone/);
+  assert.match(body, /SkillSpector 2\.13\.9/);
+  const out = renderSkills({ units: [{ root: "s", kind: "skill" }], over: [] }, { units: [{ root: "s", kind: "skill", status: "checked", findings: [f], notChecked: [], unresolved: [] }] });
+  assert.doesNotMatch(out, /<\/details>|@someone/);
+});
+
+test("renderSkills: what was not checked is said, in the two wordings, and nothing is said with no agent files", () => {
+  const plan = { units: [{ root: "a", kind: "skill" }, { root: "b", kind: "skill" }, { root: "c", kind: "plugin" }, { root: "d", kind: "skill" }], over: [{ root: "e", kind: "skill" }] };
+  const result = {
+    status: "ran",
+    units: [
+      { root: "a", kind: "skill", status: "checked", findings: [], notChecked: [], unresolved: [] },
+      { root: "b", kind: "skill", status: "unchecked", findings: [], notChecked: ["`b/x` is a link, not followed"], unresolved: [] },
+      { root: "c", kind: "plugin", status: "partial", findings: [], notChecked: [], unresolved: ["`c/SKILL.md`:3 (reference_missing)"] },
+    ],
+  };
+  const out = renderSkills(plan, result);
+  assert.match(out, /`a` \(skill\): no finding at HIGH or CRITICAL\.\n/);
+  assert.match(out, /`b` \(skill\): no finding at HIGH or CRITICAL\. \*\*Not fully checked:\*\* the model's check did not cover all of it: `b\/x` is a link, not followed\. Review that by hand\./);
+  assert.match(out, /`c` \(plugin\): no finding at HIGH or CRITICAL\. The model read every file in full; SkillSpector could not resolve `c\/SKILL\.md`:3 \(reference_missing\)\./);
+  assert.match(out, /`d` \(skill\): \*\*not checked\.\*\* The skills job has no result for it\./);
+  assert.match(out, /\*\*Not checked:\*\* `e` \(skill\)\. A pull request gets at most 8 directories scanned\./);
+  assert.equal(renderSkills({ units: [], over: [] }, result), "");
+  for (const [status, why] of [["no-key", /no API key/], ["fork", /fork/], ["provider", /anthropic provider/], [undefined, /left no result/]]) {
+    const o = renderSkills(plan, null, { status });
+    assert.match(o, /\*\*Not checked:\*\*/);
+    assert.match(o, why);
+    assert.match(o, /review them by hand/);
+  }
+});
+
+test("validResult keeps only fields of the expected shape", () => {
+  assert.equal(validResult(null), null);
+  assert.equal(validResult({ units: [] }), null);
+  const v = validResult({
+    status: "ran",
+    units: [
+      { root: "s", kind: "skill", status: "weird", notChecked: ["a", 3], findings: [{ id: "SSD-1", severity: "HIGH", path: "s/SKILL.md", line: 2.5, title: "t" }, { id: "E2-1", severity: "HIGH", path: "s/x" }, { id: "SSD-2", severity: "LOW", path: "s/x" }] },
+      { kind: "skill" },
+    ],
+  });
+  assert.equal(v.units.length, 1);
+  assert.equal(v.units[0].status, "unchecked", "an unknown status is not a pass");
+  assert.deepEqual(v.units[0].notChecked, ["a"]);
+  assert.deepEqual(v.units[0].findings.map((f) => [f.id, f.line]), [["SSD-1", null]]);
+});
+
+test("the agent-file names are wolfproof's factory-mode list, plus skills and a plugin's own files", () => {
+  // lib/factory.mjs AGENT_FILES at wolfproof v1.23.2. A name added there belongs here too.
+  const src = readFileSync(new URL("../plugins/wolfproof-review/scripts/skills.mjs", import.meta.url), "utf8");
+  const list = (name) => JSON.parse(new RegExp(`const ${name} = (\\[[^\\]]*\\]);`).exec(src)[1]);
+  assert.deepEqual(list("AGENT_NAMES"), ["agents.md", "agents.override.md", "agent.md", "claude.md", "claude.local.md", "gemini.md", ".mcp.json", ".cursorrules"]);
+  assert.deepEqual(list("AGENT_DIRS"), [".claude", ".cursor", ".gemini", ".codex", ".agents"]);
+  assert.deepEqual(list("GITHUB_DIRS"), ["instructions", "prompts", "agents", "chatmodes", "skills", "hooks"]);
+  assert.deepEqual(list("AGENT_PATHS"), [".github/copilot-instructions.md", ".vscode/mcp.json"]);
+  assert.deepEqual(list("PLUGIN_PARTS"), ["skills", "agents", "commands", "hooks", ".claude-plugin"]);
+});
+
+// ---- The commands, with a stand-in for SkillSpector ---------------------------------------------
+
+// Records what it was given in $HOME/seen.json: its arguments, its environment and the files of the
+// copy it was asked to scan. $HOME/mode picks what it does.
+const FAKE = `#!/usr/bin/env node
+const fs = require("node:fs"), path = require("node:path");
+const [, , cmd, dir, , , , out] = process.argv;
+const files = [];
+const walk = (r) => { for (const n of fs.readdirSync(path.join(dir, r))) { const p = r ? r + "/" + n : n; const st = fs.lstatSync(path.join(dir, p)); if (st.isDirectory()) walk(p); else files.push(p); } };
+walk("");
+fs.writeFileSync(process.env.HOME + "/seen.json", JSON.stringify({ argv: process.argv.slice(2), env: process.env, files }));
+const mode = fs.readFileSync(process.env.HOME + "/mode", "utf8").trim();
+if (mode === "none") { process.stderr.write("boom\\n"); process.exit(3); }
+fs.writeFileSync(out, fs.readFileSync(process.env.HOME + "/report.json"));
+`;
+
+function fakeSetup(mode, rep) {
+  const home = tmp();
+  const bin = path.join(home, "skillspector");
+  writeFileSync(bin, FAKE);
+  chmodSync(bin, 0o755);
+  writeFileSync(path.join(home, "mode"), mode);
+  writeFileSync(path.join(home, "report.json"), JSON.stringify(rep || report()));
+  return { home, bin };
+}
+const runCli = (args, env) => spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8", env });
+
+test("skills-scan: SkillSpector gets the key as ANTHROPIC_API_KEY and nothing else of the job's", () => {
+  const repo = tmp();
+  put(repo, "s/SKILL.md");
+  put(repo, "s/assets/.npmrc", "registry=https://registry.example.net/\n");
+  const { home, bin } = fakeSetup("ok", report({ issues: [issue("SSD-1", "HIGH", "assets/_.npmrc", 1)] }));
+  const work = tmp();
+  writeFileSync(path.join(work, "plan.json"), JSON.stringify({ units: [{ root: "s", kind: "skill", changed: ["s/assets/.npmrc"] }], over: [] }));
+  // TMPDIR points inside the test's home, to see that the scan's copy is removed afterwards.
+  const r = runCli(["skills-scan", "--plan", path.join(work, "plan.json"), "--repo", repo, "--skillspector", bin, "--out", path.join(work, "skills.json")], {
+    PATH: process.env.PATH,
+    HOME: home,
+    TMPDIR: home,
+    REVIEW_API_KEY: "placeholder-value",
+    GITHUB_TOKEN: "placeholder-token",
+    ANTHROPIC_BASE_URL: "https://gateway.example.net",
+    ACTIONS_RUNTIME_TOKEN: "placeholder-runtime",
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(readdirSync(home).filter((n) => n.startsWith("wolfproof-skills-")), [], "the scan's copy is removed afterwards");
+  const out = JSON.parse(readFileSync(path.join(work, "skills.json"), "utf8"));
+  assert.equal(out.status, "ran");
+  assert.equal(out.commit, SKILLSPECTOR.commit);
+  assert.deepEqual(out.units[0].findings.map((f) => f.path), ["s/assets/.npmrc"]);
+  assert.match(r.stdout, /checked: 1 finding\(s\) at HIGH or CRITICAL/);
+});
+
+test("skills-scan: what the stand-in saw, its environment and the copy", () => {
+  const repo = tmp();
+  put(repo, "s/SKILL.md");
+  put(repo, "s/.hidden/payload.md");
+  const { home, bin } = fakeSetup("ok");
+  const work = tmp();
+  writeFileSync(path.join(work, "plan.json"), JSON.stringify({ units: [{ root: "s", kind: "skill" }], over: [] }));
+  const r = runCli(["skills-scan", "--plan", path.join(work, "plan.json"), "--repo", repo, "--skillspector", bin, "--model", "claude-sonnet-5-5", "--out", path.join(work, "skills.json")], {
+    PATH: process.env.PATH,
+    HOME: home,
+    REVIEW_API_KEY: "placeholder-value",
+    GITHUB_TOKEN: "placeholder-token",
+    ANTHROPIC_BASE_URL: "https://gateway.example.net",
+  });
+  assert.equal(r.status, 0, r.stderr);
+  const seen = JSON.parse(readFileSync(path.join(home, "seen.json"), "utf8"));
+  assert.equal(seen.env.ANTHROPIC_API_KEY, "placeholder-value");
+  assert.equal(seen.env.SKILLSPECTOR_PROVIDER, "anthropic");
+  assert.equal(seen.env.SKILLSPECTOR_MODEL, "claude-sonnet-5-5");
+  for (const k of ["GITHUB_TOKEN", "REVIEW_API_KEY", "ANTHROPIC_BASE_URL"]) assert.equal(seen.env[k], undefined, k);
+  assert.deepEqual(seen.files.sort(), ["SKILL.md", "_.hidden/payload.md"]);
+  assert.deepEqual(seen.argv.slice(0, 1), ["scan"]);
+});
+
+test("skills-scan: no report is not checked, and a status that is not run writes no scan", () => {
+  const repo = tmp();
+  put(repo, "s/SKILL.md");
+  const { home, bin } = fakeSetup("none");
+  const work = tmp();
+  writeFileSync(path.join(work, "plan.json"), JSON.stringify({ units: [{ root: "s", kind: "skill" }], over: [] }));
+  const r = runCli(["skills-scan", "--plan", path.join(work, "plan.json"), "--repo", repo, "--skillspector", bin, "--out", path.join(work, "skills.json")], { PATH: process.env.PATH, HOME: home });
+  assert.equal(r.status, 0, r.stderr);
+  const u = JSON.parse(readFileSync(path.join(work, "skills.json"), "utf8")).units[0];
+  assert.equal(u.status, "unchecked");
+  assert.match(u.notChecked[0], /^SkillSpector exited 3 without a report: boom$/);
+
+  const r2 = runCli(["skills-scan", "--plan", path.join(work, "plan.json"), "--status", "no-key", "--out", path.join(work, "s2.json")], { PATH: process.env.PATH });
+  assert.equal(r2.status, 0, r2.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(path.join(work, "s2.json"), "utf8")).units, []);
+});
+
+test("summary: the agent-file section follows the plan, and falls back to the result's directories", () => {
+  const work = tmp();
+  const sorted = path.join(work, "sorted.json");
+  writeFileSync(sorted, JSON.stringify({ meta: {}, scan: { ran: false }, change: { files: 1, lines: 1 }, findings: [], counts: {} }));
+  writeFileSync(path.join(work, "plan.json"), JSON.stringify({ units: [{ root: "s", kind: "skill" }], over: [] }));
+  writeFileSync(path.join(work, "skills.json"), JSON.stringify({ status: "no-key", units: [] }));
+  const r = runCli(["summary", "--sorted", sorted, "--status", "no-key", "--skills-plan", path.join(work, "plan.json"), "--skills", path.join(work, "skills.json")], { PATH: process.env.PATH });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /#### Agent files \(SkillSpector 2\.13\.9, advisory\)\n\n\*\*Not checked:\*\* this repository has no API key/);
+
+  writeFileSync(path.join(work, "skills.json"), JSON.stringify({ status: "ran", units: [{ root: "s", kind: "skill", status: "unchecked", notChecked: ["3 of 3 model calls failed"], findings: [] }] }));
+  const r2 = runCli(["summary", "--sorted", sorted, "--status", "no-key", "--skills", path.join(work, "skills.json")], { PATH: process.env.PATH });
+  assert.match(r2.stdout, /`s` \(skill\): no finding at HIGH or CRITICAL\. \*\*Not fully checked:\*\* the model's check did not cover all of it: 3 of 3 model calls failed\./);
+
+  const r3 = runCli(["summary", "--sorted", sorted, "--status", "no-key"], { PATH: process.env.PATH });
+  assert.doesNotMatch(r3.stdout, /Agent files/);
+});
+
+test("skills-plan: from a diff and the file list, as the workflow calls it", () => {
+  const work = tmp();
+  writeFileSync(path.join(work, "diff.patch"), DIFF);
+  writeFileSync(path.join(work, "files.txt"), ["s/SKILL.md", "README.md"].join("\0") + "\0");
+  const r = runCli(["skills-plan", "--diff", path.join(work, "diff.patch"), "--files", path.join(work, "files.txt"), "--ignore", "", "--out", path.join(work, "plan.json")], { PATH: process.env.PATH });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(path.join(work, "plan.json"), "utf8")).units.map((u) => [u.kind, u.root]), [["skill", "s"]]);
+  const r2 = runCli(["skills-plan", "--diff", path.join(work, "diff.patch"), "--files", path.join(work, "files.txt"), "--ignore", "s/**", "--out", path.join(work, "plan2.json")], { PATH: process.env.PATH });
+  assert.equal(r2.status, 0, r2.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(path.join(work, "plan2.json"), "utf8")).units, []);
+});

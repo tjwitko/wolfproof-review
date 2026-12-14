@@ -390,7 +390,7 @@ function unfinishedLine(c) {
  * @param {object} sorted sortFindings' output
  * @param {{ review?: {status: string, model?: string, posted?: number, offDiff?: Array<{path: string, line: number}>, note?: string, stopped?: string, maxInputTokens?: number, onUnfinished?: string} }} extra
  */
-export function renderSummary(sorted, { review = { status: "not-run" } } = {}) {
+export function renderSummary(sorted, { review = { status: "not-run" }, skills = "" } = {}) {
   const m = sorted.meta || {};
   const head = m.head ? ` \`${String(m.head).slice(0, 7)}\`` : "";
   const out = [MARKER, "### wolfproof review", ""];
@@ -452,6 +452,7 @@ export function renderSummary(sorted, { review = { status: "not-run" } } = {}) {
   if (c.offDiff?.length) {
     out.push("", `⚠️ ${c.offDiff.length} comment(s) landed on lines this change did not modify: ${c.offDiff.map((o) => code(`${o.path}:${o.line}`)).join(", ")}. Please report this to wolfproof-review.`);
   }
+  if (skills) out.push(skills);
   out.push("", `<sub>[wolfproof-review](https://github.com/tjwitko/wolfproof-review) ${m.reviewVersion || ""} · rules from wolfproof's checks.md</sub>`);
 
   let body = out.join("\n");

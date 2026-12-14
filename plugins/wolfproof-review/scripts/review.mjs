@@ -10,6 +10,11 @@
 //                                                    (REVIEW_API_KEY, and the same variables as existing)
 //   review.mjs check    --diff F --since ISO --out F     (the same variables)
 //   review.mjs summary  --sorted F [--status STATUS] [--run F] [--check F] [--note TEXT] [--on-unfinished warn|fail] [--post]
+//                       [--skills-plan F [--skills F] [--skills-posted F] [--skills-status STATUS]]
+//   review.mjs skills-plan --diff F --files F --out F [--ignore GLOBS]
+//   review.mjs skills-scan --plan F --out F (--status no-key|fork|provider | --repo D --skillspector BIN [--model M] [--minutes N] [--reports DIR])
+//                                                    (REVIEW_API_KEY; SKILLSPECTOR_PROVIDER, default anthropic)
+//   review.mjs skills-post --skills F --diff F --head SHA --out F     (the same variables as existing)
 //   review.mjs outcome  --plan STATUS [--run F] [--on-unfinished warn|fail]      (GITHUB_OUTPUT, when set)
 //   review.mjs local    [base] [--no-scan]           (wolfproof: node_modules/wolfproof, else WOLFPROOF_BIN,
 //                                                    else the copy setup installed)
@@ -21,12 +26,13 @@
 
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { sortFindings, auditFindings, renderSummary, buildPrompt, buildAuditPrompt, offDiff, parseDiff, changedFromPatches, diffDisagreement, localDirName, STAMP, wolfproofCommand, reviewOutcome, finalStatus, setupRoot, scanTimeout, scanNote } from "./lib.mjs";
+import { sortFindings, auditFindings, renderSummary, buildPrompt, buildAuditPrompt, offDiff, parseDiff, changedFromPatches, diffDisagreement, localDirName, STAMP, wolfproofCommand, reviewOutcome, finalStatus, setupRoot, scanTimeout, scanNote, ignoredBy } from "./lib.mjs";
+import { SKILLSPECTOR, planUnits, changedPaths, stageUnit, readReport, inlineFindings, commentBody, fingerprint, renderSkills, validResult } from "./skills.mjs";
 import { installWolfproof, installedTags, missingTools } from "./setup.mjs";
 import { botReviewComments, postInlineComment, pullFiles, upsertSummary } from "./github.mjs";
 import { makeTools, runReview, logSafe } from "./agent.mjs";
@@ -253,7 +259,7 @@ async function summary(o) {
     maxInputTokens: ran?.maxInputTokens ?? undefined,
     onUnfinished: unfinishedMode(o["on-unfinished"]),
   };
-  const body = renderSummary(sorted, { review: shown });
+  const body = renderSummary(sorted, { review: shown, skills: skillsSection(o) });
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, body.replace(/^<!--.*-->\n/, "") + "\n");
   else process.stdout.write(body + "\n");
   if (o.post) {
@@ -265,6 +271,123 @@ async function summary(o) {
       console.log(`::notice::wolfproof-review could not post the summary comment (${err.status || ""} ${err.message.split(":")[0]}); it is in the job summary`);
     }
   }
+}
+
+// ---- Agent files, with SkillSpector -------------------------------------------------------------
+
+function skillsPlan(o) {
+  need(o, "diff", "files", "out");
+  const diffText = readText(o.diff);
+  const ignore = typeof o.ignore === "string" ? ignoredBy(lines(o.ignore.replace(/,/g, "\n"))) : () => false;
+  const plan = planUnits({ changed: changedPaths(diffText, parseDiff(diffText)), files: pathLines(readText(o.files)), ignore });
+  writeFileSync(o.out, JSON.stringify(plan, null, 2) + "\n");
+  console.log(`agent-file directories to scan: ${plan.units.length}${plan.over.length ? ` (and ${plan.over.length} over the limit)` : ""}`);
+  for (const u of plan.units) console.log(`  ${u.kind} ${logSafe(u.root || ".")}`);
+}
+
+// SkillSpector is given what it needs and nothing else: not the GitHub token, not the runner's
+// environment. The key goes to it as ANTHROPIC_API_KEY, for its anthropic provider.
+function skillspectorEnv(env, model) {
+  const out = {};
+  for (const k of ["PATH", "HOME", "USER", "LOGNAME", "LANG", "TMPDIR"]) if (env[k]) out[k] = env[k];
+  out.SKILLSPECTOR_PROVIDER = env.SKILLSPECTOR_PROVIDER || "anthropic";
+  out.SKILLSPECTOR_MODEL = model || env.SKILLSPECTOR_MODEL || "claude-sonnet-5-5";
+  if (env.REVIEW_API_KEY) out.ANTHROPIC_API_KEY = env.REVIEW_API_KEY;
+  return out;
+}
+
+function skillsScan(o) {
+  need(o, "plan", "out");
+  const plan = readJson(o.plan) || { units: [], over: [] };
+  const base = { tool: "skillspector", version: SKILLSPECTOR.version, commit: SKILLSPECTOR.commit };
+  if (typeof o.status === "string" && o.status !== "run") {
+    writeFileSync(o.out, JSON.stringify({ ...base, status: o.status, units: [] }, null, 2) + "\n");
+    console.log(`agent files not scanned: ${o.status}`);
+    return;
+  }
+  need(o, "repo", "skillspector");
+  const env = skillspectorEnv(process.env, typeof o.model === "string" ? o.model : "");
+  const deadline = Date.now() + Number(o.minutes || 25) * 60 * 1000;
+  const work = mkdtempSync(path.join(os.tmpdir(), "wolfproof-skills-"));
+  const units = [];
+  try {
+    plan.units.forEach((unit, n) => {
+      const staged = path.join(work, `unit-${n}`, "skill");
+      const report = path.join(work, `unit-${n}.json`);
+      let st;
+      let error;
+      try {
+        st = stageUnit(o.repo, unit, staged);
+      } catch (err) {
+        error = `the directory could not be copied for scanning (${err.code || err.message})`;
+      }
+      const left = deadline - Date.now();
+      if (error || st.tooLarge) {
+        // nothing to run
+      } else if (left <= 0) error = "the skills job ran out of time before this directory";
+      else {
+        const started = Date.now();
+        const r = spawnSync(o.skillspector, ["scan", staged, "--format", "json", "--output", report], {
+          env,
+          encoding: "utf8",
+          timeout: left,
+          maxBuffer: 64 * 1024 * 1024,
+        });
+        if (r.error?.code === "ETIMEDOUT") error = "SkillSpector did not finish in the time the skills job has";
+        else if (r.error) error = `SkillSpector could not start (${r.error.code || r.error.message})`;
+        else if (!existsSync(report)) error = `SkillSpector exited ${r.status} without a report: ${logSafe(String(r.stderr || "").trim().split("\n").slice(-3).join(" "))}`;
+        console.log(`  ${unit.kind} ${logSafe(unit.root || ".")}: exit ${r.status ?? "-"} in ${Math.round((Date.now() - started) / 1000)} s`);
+      }
+      // SkillSpector's own reports, kept for a run by hand; the workflow does not ask for them.
+      if (typeof o.reports === "string" && existsSync(report)) {
+        mkdirSync(o.reports, { recursive: true });
+        writeFileSync(path.join(o.reports, `${String(n).padStart(2, "0")}-${(unit.root || "root").replace(/[^A-Za-z0-9._-]+/g, "_")}.json`), readFileSync(report));
+      }
+      const result = readReport(error || st.tooLarge ? null : readJson(report), { unit, staged: st, error });
+      units.push({ root: unit.root, kind: unit.kind, changed: unit.changed, ...result });
+      console.log(`    ${result.status}: ${result.findings.length} finding(s) at HIGH or CRITICAL${result.notChecked.length ? `; not checked: ${logSafe(result.notChecked.join("; "))}` : ""}`);
+    });
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+  writeFileSync(o.out, JSON.stringify({ ...base, status: "ran", units }, null, 2) + "\n");
+}
+
+async function skillsPost(o) {
+  need(o, "skills", "diff", "head", "out");
+  const result = validResult(readJson(o.skills));
+  const posted = [];
+  if (result?.status === "ran") {
+    let existing = [];
+    try {
+      existing = (await botReviewComments()).map((c) => c.body || "");
+    } catch (err) {
+      console.log(`::warning::could not list earlier comments (${err.status || ""}); agent-file findings may repeat`);
+    }
+    for (const f of inlineFindings(result, parseDiff(readText(o.diff)), existing)) {
+      try {
+        await postInlineComment({ path: f.path, line: f.line, body: commentBody(f), commitId: o.head });
+        posted.push(fingerprint(f));
+      } catch (err) {
+        console.log(`::warning::could not post an agent-file finding on ${logSafe(f.path)}:${f.line} (${err.status || err.message.split(":")[0]})`);
+      }
+    }
+  }
+  writeFileSync(o.out, JSON.stringify({ posted }) + "\n");
+  console.log(`agent-file findings posted inline: ${posted.length}`);
+}
+
+/** The summary's agent-file section, from the review job's own plan and the skills job's result. */
+function skillsSection(o) {
+  const result = typeof o.skills === "string" ? validResult(readJson(o.skills)) : null;
+  // Without a diff of its own (the scan left nothing), the review job takes the directories from the
+  // skills job's result, so they are still accounted for.
+  const own = typeof o["skills-plan"] === "string" ? readJson(o["skills-plan"]) : null;
+  const plan = Array.isArray(own?.units) ? own : result ? { units: result.units.map((u) => ({ root: u.root, kind: u.kind })), over: [] } : null;
+  if (!plan) return "";
+  const posted = typeof o["skills-posted"] === "string" ? readJson(o["skills-posted"])?.posted || [] : [];
+  const status = typeof o["skills-status"] === "string" && o["skills-status"] !== "run" ? o["skills-status"] : result && result.status !== "ran" ? result.status : undefined;
+  return renderSkills(plan, result?.status === "ran" ? result : null, { status, inline: new Set(posted) });
 }
 
 // ---- Local use, from the /wolfproof-review command --------------------------------------------
@@ -539,7 +662,7 @@ async function local(o) {
 }
 
 const o = opts(process.argv.slice(2));
-const commands = { sort, prompt, existing, run: review, check, summary, outcome, local, setup };
+const commands = { sort, prompt, existing, run: review, check, summary, outcome, local, setup, "skills-plan": skillsPlan, "skills-scan": skillsScan, "skills-post": skillsPost };
 const run = commands[o._[0]];
 if (!run) {
   console.error(`usage: review.mjs <${Object.keys(commands).join("|")}> ...`);

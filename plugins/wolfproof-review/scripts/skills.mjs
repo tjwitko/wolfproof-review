@@ -1,0 +1,437 @@
+// The agent files a pull request touches, checked with NVIDIA SkillSpector's model stage, as advisory
+// comments. Nothing here fails a build.
+//
+// Three parts, each usable alone:
+//   planUnits    which directories to scan: each skill, plugin or agent directory the change touches
+//   stageUnit    a copy of one, made so that SkillSpector's model reads every file in it
+//   readReport   what one SkillSpector report says, and what it leaves unchecked
+//
+// Only SkillSpector's semantic findings (SDI, SQP, SSD) at HIGH or CRITICAL are reported. Its overall
+// verdict and its static findings are not: measured on 53 skills, the static layer flagged 9 of 27
+// legitimate ones and caught 10 of 26 planted, while the semantic findings at HIGH or CRITICAL caught
+// 26 of 26 and flagged none of the 27.
+//
+// A scan that did not cover everything says so, never nothing. Two things SkillSpector does not
+// record are checked here instead: a file whose path has a segment starting with "." is never sent
+// to its model, and its scope exclusions (a skipped directory, a link) leave its completeness at 100%.
+
+import { copyFileSync, lstatSync, mkdirSync, readdirSync, readlinkSync, symlinkSync } from "node:fs";
+import path from "node:path";
+
+import { code, onChangedLine, unquote } from "./lib.mjs";
+
+// The release measured, by the commit its tag points to. The workflow checks out this commit and
+// installs from its uv.lock, so every dependency is pinned by hash.
+export const SKILLSPECTOR = {
+  repository: "NVIDIA/SkillSpector",
+  version: "2.13.9",
+  commit: "9af01233e8f77a83c230829787e243e56d5c24e7",
+};
+
+export const SEMANTIC = /^(SDI|SQP|SSD)-\d+$/;
+export const REPORTED = new Set(["HIGH", "CRITICAL"]);
+export const SEMANTIC_ANALYZERS = ["semantic_developer_intent", "semantic_quality_policy", "semantic_security_discovery"];
+// At most this many directories are scanned for one pull request; the rest are listed as not checked.
+export const MAX_UNITS = 8;
+// A directory with more than this many bytes of files is not copied or scanned.
+export const MAX_UNIT_BYTES = 50 * 1024 * 1024;
+// Inline comments from one run; further findings are listed in the summary.
+export const MAX_SKILL_COMMENTS = 10;
+
+// ---- Which files are agent files ---------------------------------------------------------------
+//
+// wolfproof's factory-mode list (lib/factory.mjs AGENT_FILES), and two more kinds: a directory with a
+// SKILL.md, and a Claude Code plugin's own files. test/skills.test.mjs pins the names.
+
+const AGENT_NAMES = ["agents.md", "agents.override.md", "agent.md", "claude.md", "claude.local.md", "gemini.md", ".mcp.json", ".cursorrules"];
+const AGENT_DIRS = [".claude", ".cursor", ".gemini", ".codex", ".agents"];
+const GITHUB_DIRS = ["instructions", "prompts", "agents", "chatmodes", "skills", "hooks"];
+const AGENT_PATHS = [".github/copilot-instructions.md", ".vscode/mcp.json"];
+const PLUGIN_PARTS = ["skills", "agents", "commands", "hooks", ".claude-plugin"];
+
+// Trees SkillSpector skips, and .git. They are not copied, and a unit that has one says so.
+const SKIPPED_TREES = ["node_modules", "venv", ".venv", "__pycache__", ".tox", ".pytest_cache", ".git"];
+
+const lower = (s) => String(s).normalize("NFC").toLowerCase();
+const dirOf = (p) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
+const join = (a, b) => (a ? `${a}/${b}` : b);
+const ancestors = (p) => {
+  const out = [];
+  for (let d = dirOf(p); ; d = dirOf(d)) {
+    out.push(d);
+    if (!d) return out;
+  }
+};
+
+/**
+ * The directories to scan for a change.
+ * @param {{changed: string[], files: string[], ignore?: (p: string) => boolean}} o
+ *   changed: paths the change adds, modifies or renames to, from the repository's top; files: every
+ *   path in the repository at the change's head.
+ * @returns {{units: Array<{root: string, kind: string, files?: string[], changed: string[]}>, over: Array<{root: string, kind: string, changed: string[]}>}}
+ *   kind is skill (a directory with SKILL.md), plugin (one with .claude-plugin/plugin.json), dir (an
+ *   agent directory such as .claude) or files (the agent files of one directory, such as CLAUDE.md).
+ */
+export function planUnits({ changed, files, ignore = () => false }) {
+  const byLower = new Map(files.map((f) => [lower(f), f]));
+  const has = (p) => byLower.has(lower(p));
+  const skillAt = (d) => has(join(d, "SKILL.md"));
+  const pluginAt = (d) => has(join(d, ".claude-plugin/plugin.json"));
+  const units = new Map();
+  const add = (key, unit, p) => {
+    const u = units.get(key) || { ...unit, changed: [] };
+    u.changed.push(p);
+    units.set(key, u);
+  };
+  for (const p of changed) {
+    // A deleted file counts for the directory it leaves: taking a line out of a skill changes it.
+    if (ignore(p)) continue;
+    const parts = lower(p).split("/");
+    const skill = ancestors(p).find(skillAt);
+    if (skill !== undefined) {
+      add(`skill:${skill}`, { root: skill, kind: "skill" }, p);
+      continue;
+    }
+    const plugin = ancestors(p).find((d) => pluginAt(d) && PLUGIN_PARTS.includes(lower(p.slice(d ? d.length + 1 : 0)).split("/")[0]));
+    if (plugin !== undefined) {
+      add(`plugin:${plugin}`, { root: plugin, kind: "plugin" }, p);
+      continue;
+    }
+    const segs = p.split("/");
+    const at = parts.findIndex((s, i) => i < parts.length - 1 && (AGENT_DIRS.includes(s) || s === ".claude-plugin"));
+    const gh = parts.findIndex((s, i) => s === ".github" && i < parts.length - 2 && GITHUB_DIRS.includes(parts[i + 1]));
+    const first = [at, gh === -1 ? -1 : gh + 1].filter((i) => i >= 0).sort((a, b) => a - b)[0];
+    if (first !== undefined) {
+      const root = segs.slice(0, first + 1).join("/");
+      add(`dir:${root}`, { root, kind: "dir" }, p);
+      continue;
+    }
+    const tail2 = parts.slice(-2).join("/");
+    if (AGENT_NAMES.includes(parts[parts.length - 1]) || AGENT_PATHS.includes(tail2)) {
+      const root = AGENT_PATHS.includes(tail2) ? segs.slice(0, -2).join("/") : dirOf(p);
+      add(`files:${root}`, { root, kind: "files" }, p);
+    }
+  }
+  // A files unit is every agent file of its directory at the head, so each is read with the others.
+  for (const u of units.values()) {
+    if (u.kind !== "files") continue;
+    u.files = files
+      .filter((f) => {
+        const rel = u.root ? (lower(f).startsWith(lower(u.root) + "/") ? f.slice(u.root.length + 1) : null) : f;
+        if (rel === null) return false;
+        const rp = lower(rel).split("/");
+        return (rp.length === 1 && AGENT_NAMES.includes(rp[0])) || (rp.length === 2 && AGENT_PATHS.includes(rp.join("/")));
+      })
+      .sort();
+  }
+  // What the head still has: a unit whose files are all gone has nothing to scan.
+  for (const [k, u] of units) {
+    const inside = (f) => !u.root || lower(f).startsWith(lower(u.root) + "/");
+    if (u.kind === "files" ? !u.files.length : !files.some(inside)) units.delete(k);
+  }
+  const list = [...units.values()].sort((a, b) => (a.root === b.root ? a.kind.localeCompare(b.kind) : a.root.localeCompare(b.root)));
+  return { units: list.slice(0, MAX_UNITS), over: list.slice(MAX_UNITS) };
+}
+
+/**
+ * The paths a diff touches: parseDiff's files (added, modified or renamed to, on the new side), the
+ * new name of a rename with no change, and each file deleted or renamed away, by its old name.
+ */
+export function changedPaths(diffText, parsed) {
+  const out = new Set(parsed.keys());
+  const text = String(diffText || "");
+  for (const m of text.matchAll(/^rename (?:from|to) (.+)$/gm)) out.add(unquote(m[1]));
+  for (const m of text.matchAll(/^--- (.+)\n\+\+\+ \/dev\/null$/gm)) out.add(unquote(m[1].replace(/\t$/, "")).replace(/^a\//, ""));
+  return [...out];
+}
+
+// ---- A copy SkillSpector's model reads in full -------------------------------------------------
+
+// SkillSpector never sends a file whose path has a segment starting with "." to its model, and does
+// not record that it left it out (build_context.py, _is_hidden_path). In the copy each such segment
+// gets a "_" in front, so `.claude-plugin/plugin.json` is read as `_.claude-plugin/plugin.json`.
+const visible = (rel) =>
+  rel
+    .split("/")
+    .map((s) => (s.startsWith(".") ? `_${s}` : s))
+    .join("/");
+
+/**
+ * Copy a unit into `dest` for scanning. A link is copied as a link and never followed, so its
+ * target's bytes are not in the copy; a skipped tree is not copied. In a plugin or agent directory, a
+ * skill inside it (a directory with its own SKILL.md) is left out: it is scanned on its own when the
+ * change touches it.
+ * @returns {{renames: Map<string, string>, links: string[], skipped: string[], collisions: string[], other: string[], files: number, bytes: number, tooLarge: boolean, nested: string[]}}
+ *   renames: the copy's path, from its top, to the original's, from the unit's root.
+ */
+export function stageUnit(repoDir, unit, dest) {
+  const out = { renames: new Map(), links: [], skipped: [], collisions: [], other: [], files: 0, bytes: 0, tooLarge: false, nested: [] };
+  const base = path.join(repoDir, unit.root);
+  mkdirSync(dest, { recursive: true });
+  const entries = [];
+  const walk = (rel) => {
+    let names;
+    try {
+      names = readdirSync(path.join(base, rel)).sort();
+    } catch {
+      out.other.push(rel || ".");
+      return;
+    }
+    for (const n of names) {
+      const r = rel ? `${rel}/${n}` : n;
+      const st = lstatSync(path.join(base, r));
+      if (st.isDirectory()) {
+        if (SKIPPED_TREES.includes(lower(n))) out.skipped.push(`${r}/`);
+        else if (unit.kind !== "skill" && readdirSync(path.join(base, r)).some((x) => lower(x) === "skill.md")) out.nested.push(`${r}/`);
+        else walk(r);
+      } else entries.push([r, st]);
+    }
+  };
+  if (unit.kind === "files") {
+    for (const f of unit.files || []) entries.push([unit.root ? f.slice(unit.root.length + 1) : f, lstatSync(path.join(repoDir, f))]);
+  } else walk("");
+  const originals = new Set(entries.map(([r]) => r));
+  for (const [r, st] of entries) {
+    const v = visible(r);
+    if (v !== r && originals.has(v)) {
+      out.collisions.push(r, v);
+      continue;
+    }
+    const target = path.join(dest, v);
+    mkdirSync(path.dirname(target), { recursive: true });
+    if (st.isSymbolicLink()) {
+      out.links.push(r);
+      symlinkSync(readlinkSync(path.join(base, r)), target);
+    } else if (st.isFile()) {
+      out.bytes += st.size;
+      if (out.bytes > MAX_UNIT_BYTES) {
+        out.tooLarge = true;
+        return out;
+      }
+      copyFileSync(path.join(base, r), target);
+      out.files++;
+    } else {
+      out.other.push(r);
+      continue;
+    }
+    out.renames.set(v, r);
+  }
+  return out;
+}
+
+// ---- Reading one report -------------------------------------------------------------------------
+
+// Partials that are about what a file names or what the static parser resolved, not about what the
+// model was given: a path a skill names that is not in it, a reference list cut at its limit, an
+// expression the static parser could not bound. The semantic stage still reads such a file in full.
+const UNRESOLVED_ONLY = new Set([
+  "reference_resolution:reference_missing",
+  "reference_resolution:reference_extraction_limit",
+  "static:static_parse_limit",
+  "static:obfuscated_instruction_text",
+]);
+
+const clip = (s, n) => {
+  const t = String(s ?? "").replace(/\s+/g, " ").trim();
+  return t.length > n ? t.slice(0, n - 1) + "…" : t;
+};
+
+/**
+ * What one SkillSpector report says about one unit.
+ * @param {object|null} report SkillSpector's JSON report, or null when there is none
+ * @param {{unit: {root: string}, staged?: ReturnType<typeof stageUnit>, error?: string}} ctx
+ * @returns {{status: "checked"|"partial"|"unchecked", findings: Array<object>, notChecked: string[], unresolved: string[]}}
+ *   unchecked: the model's check did not cover everything (notChecked says what); partial: it read
+ *   every file, and SkillSpector could not resolve what unresolved lists; checked: neither.
+ */
+export function readReport(report, { unit, staged, error }) {
+  const notChecked = [];
+  const unresolved = [];
+  const findings = [];
+  const renames = staged?.renames || new Map();
+  const real = (f) => join(unit.root, renames.get(f) ?? f);
+  if (staged) {
+    for (const l of staged.links) notChecked.push(`${code(real(l))} is a link, not followed`);
+    for (const s of staged.skipped) notChecked.push(`${code(join(unit.root, s))} is not read (a dependency or tool tree)`);
+    for (let i = 0; i < staged.collisions.length; i += 2) {
+      notChecked.push(`${code(join(unit.root, staged.collisions[i]))} is not read: its copy's name is taken by ${code(join(unit.root, staged.collisions[i + 1]))}`);
+    }
+    for (const o of staged.other) notChecked.push(`${code(join(unit.root, o))} is not a regular file`);
+    for (const n of staged.nested) notChecked.push(`${code(join(unit.root, n))} is a skill of its own, scanned only when this change touches it`);
+    if (staged.tooLarge) notChecked.push(`the directory is over ${MAX_UNIT_BYTES / 1024 / 1024} MB, so it was not scanned`);
+  }
+  if (staged?.tooLarge) return { status: "unchecked", findings, notChecked, unresolved };
+  if (error || !report || typeof report !== "object") {
+    notChecked.unshift(error ? clip(error, 300) : "SkillSpector wrote no report");
+    return { status: "unchecked", findings, notChecked, unresolved };
+  }
+  const meta = report.metadata || {};
+  const ac = report.analysis_completeness || {};
+  if (report.execution_successful === false) notChecked.push("SkillSpector reports that the scan did not run to its end");
+  if (meta.llm_requested !== true || meta.llm_available === false) notChecked.push("SkillSpector ran without its model");
+  const tried = Number(meta.llm_calls_attempted ?? 0);
+  const done = Number(meta.llm_calls_succeeded ?? 0);
+  if (tried === 0) notChecked.push("no model call was made");
+  else if (done !== tried) notChecked.push(`${tried - done} of ${tried} model calls failed`);
+  const statuses = Array.isArray(ac.analyzer_statuses) ? ac.analyzer_statuses : [];
+  for (const id of SEMANTIC_ANALYZERS) {
+    const s = statuses.find((a) => a.analyzer_id === id);
+    if (!s || s.status !== "completed") notChecked.push(`its ${id.replace(/_/g, " ")} step ${s ? `ended ${clip(s.status, 40)}` : "did not run"}`);
+  }
+  for (const a of statuses) if (Number(a.failed) > 0 && (a.status === "completed" || !SEMANTIC_ANALYZERS.includes(a.analyzer_id))) notChecked.push(`its ${clip(a.analyzer_id, 60)} step failed on ${a.failed} item(s)`);
+  if (Number(ac.entirely_uninspected_files) > 0) notChecked.push(`${ac.entirely_uninspected_files} file(s) were not inspected at all`);
+  for (const e of Array.isArray(ac.scope_exclusions) ? ac.scope_exclusions : []) {
+    const p = String(e.path || "?");
+    notChecked.push(`${code(real(p.replace(/\/$/, "")) + (p.endsWith("/") ? "/" : ""))} is outside SkillSpector's scope (${clip(e.reason_code, 60)})`);
+  }
+  // A path SKILL.md names that the copy renamed is there, under its new name.
+  const renamedFrom = new Set([...renames.entries()].filter(([v, r]) => v !== r).map(([, r]) => r));
+  const refs = Array.isArray(ac.references) ? ac.references : [];
+  const namesRenamed = (e) =>
+    refs.some((r) => r.source_path === e.path && r.line === e.start_line && [...renamedFrom].some((o) => String(r.evidence || "").includes(o)));
+  for (const e of Array.isArray(ac.ledger_exceptions) ? ac.ledger_exceptions : []) {
+    const kind = `${e.phase}:${e.reason_code}`;
+    const where = `${code(real(String(e.path || "?")))}${e.start_line ? `:${e.start_line}` : ""}`;
+    if (UNRESOLVED_ONLY.has(kind) && e.outcome === "partial") {
+      if (e.reason_code === "reference_missing" && namesRenamed(e)) continue;
+      unresolved.push(`${where} (${clip(e.reason_code, 60)})`);
+    } else notChecked.push(`${where}: ${clip(e.reason_code || e.outcome, 60)}`);
+  }
+  for (const i of Array.isArray(report.issues) ? report.issues : []) {
+    const id = String(i.id || "");
+    if (/^AE5-/.test(id)) notChecked.push(`${code(real(i.location?.file || "?"))} is too large for the model to read whole`);
+    if (!SEMANTIC.test(id) || !REPORTED.has(i.severity)) continue;
+    const loc = i.location || {};
+    findings.push({
+      id,
+      severity: i.severity,
+      path: real(loc.file || "SKILL.md"),
+      line: Number.isInteger(loc.start_line) && loc.start_line > 0 ? loc.start_line : null,
+      title: clip(i.finding || i.pattern || i.category, 300),
+      explanation: clip(i.explanation, 1200),
+    });
+  }
+  // An incomplete scan with no exception recorded at all has left out something it does not name.
+  const exceptions = Array.isArray(ac.ledger_exceptions) ? ac.ledger_exceptions.length : 0;
+  if (ac.is_complete === false && !notChecked.length && !exceptions) notChecked.push("SkillSpector reports the scan incomplete, without saying where");
+  const status = notChecked.length ? "unchecked" : unresolved.length ? "partial" : "checked";
+  return { status, findings, notChecked, unresolved };
+}
+
+// ---- What the pull request is told -------------------------------------------------------------
+
+const str = (v, n) => (typeof v === "string" ? clip(v, n) : "");
+const strs = (v, n) => (Array.isArray(v) ? v.filter((x) => typeof x === "string").slice(0, 200).map((x) => clip(x, n)) : []);
+
+/**
+ * The skills job's result, keeping only fields of the expected shape. It comes from another job, as
+ * an artifact, and its text is SkillSpector's model's, about the pull request's files.
+ */
+export function validResult(r) {
+  if (!r || typeof r !== "object" || typeof r.status !== "string") return null;
+  const units = (Array.isArray(r.units) ? r.units : []).filter((u) => u && typeof u === "object" && typeof u.root === "string").slice(0, MAX_UNITS);
+  return {
+    status: clip(r.status, 40),
+    units: units.map((u) => ({
+      root: u.root,
+      kind: str(u.kind, 20),
+      status: ["checked", "partial", "unchecked"].includes(u.status) ? u.status : "unchecked",
+      notChecked: strs(u.notChecked, 400),
+      unresolved: strs(u.unresolved, 400),
+      findings: (Array.isArray(u.findings) ? u.findings : [])
+        .filter((f) => f && typeof f === "object" && SEMANTIC.test(String(f.id)) && REPORTED.has(f.severity) && typeof f.path === "string")
+        .slice(0, 50)
+        .map((f) => ({
+          id: f.id,
+          severity: f.severity,
+          path: f.path,
+          line: Number.isInteger(f.line) && f.line > 0 ? f.line : null,
+          title: str(f.title, 300),
+          explanation: str(f.explanation, 1200),
+        })),
+    })),
+  };
+}
+
+// Text from a report is the model's, about the pull request's files, which can quote them.
+const safe = (s) => String(s).replace(/</g, "&lt;").replace(/@(?=[A-Za-z0-9-])/g, "@​");
+
+export const SKILLS_MARK = "wolfproof-review:skills";
+
+/** A finding's key, the same on every run, so a comment is not posted twice. */
+export function fingerprint(f) {
+  let h = 0;
+  for (const c of `${f.path}\n${f.line}\n${f.id.split("-")[0]}\n${f.title}`) h = (Math.imul(h, 31) + c.charCodeAt(0)) | 0;
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+
+export function commentBody(f) {
+  return [
+    `**SkillSpector · ${f.severity} · ${safe(f.id.split("-")[0])}** ${safe(f.title)}`,
+    "",
+    safe(f.explanation),
+    "",
+    `<sub>Advisory, from SkillSpector ${SKILLSPECTOR.version}'s model check of the agent files this change touches. wolfproof-review does not fail the build for it.</sub>`,
+    `<!-- ${SKILLS_MARK}:${fingerprint(f)} -->`,
+  ].join("\n");
+}
+
+/** The findings that go inline: on a line this change added or modified, at most `max`, none already posted. */
+export function inlineFindings(result, changed, existing = [], max = MAX_SKILL_COMMENTS) {
+  const posted = new Set(existing.map((b) => (String(b).match(new RegExp(`${SKILLS_MARK}:([0-9a-f]{8})`)) || [])[1]).filter(Boolean));
+  const out = [];
+  for (const u of result?.units || []) {
+    for (const f of u.findings || []) {
+      if (out.length >= max) return out;
+      if (f.line && onChangedLine(changed, f.path, f.line) && !posted.has(fingerprint(f))) out.push(f);
+    }
+  }
+  return out;
+}
+
+const KIND = { skill: "skill", plugin: "plugin", dir: "agent directory", files: "agent files" };
+
+/**
+ * The summary's section on agent files. Present whenever the change touched one, whatever happened.
+ * @param {{units: object[], over: object[]}} plan planUnits' output, from the review job's own diff
+ * @param {object|null} result the skills job's result, or null when it left none
+ * @param {{status?: string, inline?: Set<string>}} o status: why the check did not run, when it did not
+ */
+export function renderSkills(plan, result, { status, inline = new Set() } = {}) {
+  if (!plan.units.length && !plan.over.length) return "";
+  const out = ["", `#### Agent files (SkillSpector ${SKILLSPECTOR.version}, advisory)`, ""];
+  const name = (u) => `${code(u.root || ".")} (${KIND[u.kind] || u.kind})`;
+  const why = {
+    "no-key": "this repository has no API key for the review",
+    fork: "a pull request from a fork gets no secrets",
+    provider: "the check runs only with the anthropic provider and no `base-url`",
+    "no-result": "the skills job left no result; see its log",
+  }[status || (result ? "" : "no-result")];
+  if (why) {
+    out.push(`**Not checked:** ${why}. This change touches agent files in ${plan.units.concat(plan.over).map(name).join(", ")}; review them by hand.`);
+    return out.join("\n");
+  }
+  const byRoot = new Map((result.units || []).map((u) => [`${u.kind}:${u.root}`, u]));
+  for (const u of plan.units) {
+    const r = byRoot.get(`${u.kind}:${u.root}`);
+    if (!r) {
+      out.push(`- ${name(u)}: **not checked.** The skills job has no result for it.`);
+      continue;
+    }
+    const below = r.findings.filter((f) => !inline.has(fingerprint(f)));
+    const counted = r.findings.length ? `${r.findings.length} finding(s) at HIGH or CRITICAL${r.findings.length - below.length ? `, ${r.findings.length - below.length} inline` : ""}` : "no finding at HIGH or CRITICAL";
+    let line = `- ${name(u)}: ${counted}.`;
+    if (r.status === "unchecked") {
+      const list = r.notChecked.slice(0, 8).join("; ") + (r.notChecked.length > 8 ? `; and ${r.notChecked.length - 8} more` : "");
+      line += ` **Not fully checked:** the model's check did not cover all of it: ${list}. Review that by hand.`;
+    } else if (r.status === "partial") {
+      const list = r.unresolved.slice(0, 6).join(", ") + (r.unresolved.length > 6 ? `, and ${r.unresolved.length - 6} more` : "");
+      line += ` The model read every file in full; SkillSpector could not resolve ${list}.`;
+    }
+    out.push(line);
+    for (const f of below) out.push(`  - **${f.severity}** ${safe(f.id.split("-")[0])} · ${code(`${f.path}${f.line ? `:${f.line}` : ""}`)}: ${safe(clip(f.title, 240))}`);
+  }
+  if (plan.over.length) out.push(`- **Not checked:** ${plan.over.map(name).join(", ")}. A pull request gets at most ${MAX_UNITS} directories scanned.`);
+  out.push("", "<sub>Only SkillSpector's semantic findings at HIGH or CRITICAL are listed; its overall verdict and static findings are not.</sub>");
+  return out.join("\n");
+}
