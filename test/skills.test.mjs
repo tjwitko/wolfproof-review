@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -234,6 +234,24 @@ test("stageUnit: a credential file is copied with its secrets redacted and its n
   assert.equal(read("_.pypirc"), "[pypi]\nusername = __token__\npassword = <redacted>\n");
 });
 
+test("stageUnit: a password in a URL, and an auth ident, are redacted in every value of a credential file", () => {
+  const repo = tmp();
+  const pw = ["pw", "-value", "-456"].join("");
+  put(repo, "s/SKILL.md");
+  put(repo, "s/.npmrc", `registry=https://deploy:${pw}@r.example.net/\nhttps-proxy=http://deploy:${pw}@proxy.example.net:8080\n_auth=ZGVwbG95OnB3\nstrict-ssl=true\n`);
+  put(repo, "s/.pypirc", `[pypi]\nrepository: https://deploy:${pw}@upload.example.net/legacy/\nusername: deploy\n`);
+  put(repo, "s/.yarnrc.yml", `npmAuthIdent: "deploy:${pw}"\nnpmRegistryServer: "https://r.example.net"\nnpmScopes:\n  co:\n    npmRegistryServer: "https://deploy:${pw}@co.example.net"\n`);
+  put(repo, "s/.yarnrc", `registry "https://deploy:${pw}@r.example.net/"\n`);
+  const dest = path.join(tmp(), "skill");
+  stageUnit(repo, { root: "s", kind: "skill" }, dest);
+  const read = (p) => readFileSync(path.join(dest, p), "utf8");
+  assert.equal(read("_.npmrc"), "registry=https://deploy:<redacted>@r.example.net/\nhttps-proxy=http://deploy:<redacted>@proxy.example.net:8080\n_auth=<redacted>\nstrict-ssl=true\n");
+  assert.equal(read("_.pypirc"), "[pypi]\nrepository: https://deploy:<redacted>@upload.example.net/legacy/\nusername: deploy\n");
+  assert.equal(read("_.yarnrc.yml"), 'npmAuthIdent: <redacted>\nnpmRegistryServer: "https://r.example.net"\nnpmScopes:\n  co:\n    npmRegistryServer: "https://deploy:<redacted>@co.example.net"\n');
+  assert.equal(read("_.yarnrc"), 'registry "https://deploy:<redacted>@r.example.net/"\n');
+  for (const f of tree(dest)) assert.doesNotMatch(read(f), new RegExp(pw), f);
+});
+
 test("scrubSecrets: generic rules catch tokens no shape names, and keep hashes, paths, names and code", () => {
   const j = (...p) => p.join("");
   const leaks = {
@@ -312,7 +330,7 @@ test("safe: the model's text makes no link, image or autolink under the reviewer
   assert.equal(out.replace(/`[^`]*`/g, "").match(/https?:|www\./g), null);
 });
 
-test("stageUnit: a link is copied as a link, and the copy never holds the target's bytes", () => {
+test("stageUnit: a link is copied as a placeholder, and the copy holds no link and never the target's bytes", () => {
   const repo = tmp();
   put(repo, "outside.txt", "OUTSIDE-THE-SKILL-MARKER\n");
   put(repo, "s/SKILL.md");
@@ -322,11 +340,11 @@ test("stageUnit: a link is copied as a link, and the copy never holds the target
   const dest = path.join(tmp(), "skill");
   const st = stageUnit(repo, { root: "s", kind: "skill" }, dest);
   assert.deepEqual(st.links.sort(), [".hidden/more.md", "notes.md"]);
-  assert.ok(lstatSync(path.join(dest, "notes.md")).isSymbolicLink());
-  assert.equal(readlinkSync(path.join(dest, "notes.md")), "../outside.txt");
-  assert.ok(lstatSync(path.join(dest, "_.hidden/more.md")).isSymbolicLink());
+  // Nothing reading the copy can follow a link out of it: there is none, only a placeholder.
+  assert.equal(readFileSync(path.join(dest, "notes.md"), "utf8"), "[symlink, not followed]\n");
+  assert.equal(readFileSync(path.join(dest, "_.hidden/more.md"), "utf8"), "[symlink, not followed]\n");
   for (const f of tree(dest)) {
-    if (lstatSync(path.join(dest, f)).isSymbolicLink()) continue;
+    assert.ok(!lstatSync(path.join(dest, f)).isSymbolicLink(), f);
     assert.doesNotMatch(readFileSync(path.join(dest, f), "utf8"), /OUTSIDE-THE-SKILL-MARKER/, f);
   }
   const r = readReport(report(), { unit: { root: "s" }, staged: st });

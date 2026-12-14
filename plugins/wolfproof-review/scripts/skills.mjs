@@ -15,7 +15,7 @@
 // record are checked here instead: a file whose path has a segment starting with "." is never sent
 // to its model, and its scope exclusions (a skipped directory, a link) leave its completeness at 100%.
 
-import { closeSync, copyFileSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import { code, onChangedLine, unquote } from "./lib.mjs";
@@ -199,10 +199,10 @@ const flag = (v) => /^(true|false|yes|no|on|off|0|1)$/i.test(v.trim());
  * NAME=value lines whose name is a credential's, the value replaced. `colon` also reads NAME: value
  * (INI and YAML); an .npmrc key holds colons itself (//host/:_authToken), so it splits at = only.
  */
-function redactAssignments(text, { all = false, colon = false } = {}) {
+function redactAssignments(text, { all = false, colon = false, ident = false } = {}) {
   const line = colon ? /^([ \t]*(?:export[ \t]+)?)([^\s=:#;][^=:\n]*?)([ \t]*[=:][ \t]*)([^\r\n]*)/gm : /^([ \t]*(?:export[ \t]+)?)([^\s=#;][^=\n]*?)([ \t]*=[ \t]*)([^\r\n]*)/gm;
   return String(text).replace(line, (m, lead, name, sep, value) =>
-    value && (all || (credentialName(name.trim()) && !flag(value))) && !reference(value) ? `${lead}${name}${sep}<redacted>` : m,
+    value && (all || ((credentialName(name.trim()) || (ident && /ident$/i.test(name.trim()))) && !flag(value))) && !reference(value) ? `${lead}${name}${sep}<redacted>` : m,
   );
 }
 /** "name": "value" pairs whose name is a credential's. */
@@ -217,10 +217,17 @@ const lastParts = (rel, n) => lower(rel).split("/").slice(-n).join("/");
  * can quote what it reads. Names are kept, so a finding can still say what the file sets.
  */
 export function redactorFor(rel) {
+  const r = fileRedactor(rel);
+  // A URL's password, in any value of these files: a registry or a proxy given as
+  // https://user:password@host is a credential whatever the line is named.
+  return r && ((t) => r(t).replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^\s\/:@"'<>]*):[^\s@\/"'<>]+@/gi, "$1:<redacted>@"));
+}
+function fileRedactor(rel) {
   const name = lower(rel.split("/").pop());
   if (name === ".env" || name.startsWith(".env.")) return redactEnv;
-  if (name === ".npmrc") return (t) => redactAssignments(t);
-  if (name === ".pypirc" || name === ".yarnrc" || name === ".yarnrc.yml") return (t) => redactAssignments(t, { colon: true });
+  // npm's and Yarn's `_auth` and `npmAuthIdent` hold user:password, so a name ending in ident counts.
+  if (name === ".npmrc") return (t) => redactAssignments(t, { ident: true });
+  if (name === ".pypirc" || name === ".yarnrc" || name === ".yarnrc.yml") return (t) => redactAssignments(t, { colon: true, ident: true });
   if (lastParts(rel, 2) === ".docker/config.json") return redactJsonPairs;
   if (lastParts(rel, 2) === ".aws/credentials") return (t) => redactAssignments(t, { all: true });
   if (name === ".netrc" || name === "_netrc") return (t) => String(t).replace(/\b(password|account)(\s+)(\S+)/g, "$1$2<redacted>");
@@ -390,8 +397,10 @@ export function stageUnit(repoDir, unit, dest) {
     const target = path.join(dest, v);
     mkdirSync(path.dirname(target), { recursive: true });
     if (st.isSymbolicLink()) {
+      // A placeholder, not a live link: nothing that reads the copy can follow it out of the pull
+      // request, SkillSpector's reference resolver included. The summary names the link.
       out.links.push(r);
-      symlinkSync(readlinkSync(path.join(base, r)), target);
+      writeFileSync(target, "[symlink, not followed]\n");
     } else if (st.isFile()) {
       out.bytes += st.size;
       if (out.bytes > MAX_UNIT_BYTES) {

@@ -154,7 +154,8 @@ each such part gets a `_` in front, and maps the findings back to the real paths
 
 Being hidden also kept credential files from the model, so the copy keeps their secrets out:
 `.env`, `.npmrc`, `.pypirc`, `.yarnrc`, `.netrc`, `.git-credentials`, `.pgpass`, `.aws/credentials`
-and `.docker/config.json` are written with each secret value replaced by `<redacted>`. Names, hosts
+and `.docker/config.json` are written with each secret value replaced by `<redacted>`, including a
+password in a URL (`https://user:<redacted>@host`) on any line of them. Names, hosts
 and references such as `${NPM_TOKEN}` stay, so a finding can still say what the file does. What the
 model writes is posted only after secrets in it are replaced the same way: token shapes (GitHub,
 npm, AWS, Slack, Anthropic and OpenAI, Google, JSON web tokens, private keys), credential
@@ -302,7 +303,8 @@ The workflow has three jobs.
   its pinned commit, every dependency from that commit's lock file by hash, and has it read a copy
   of each directory. It holds the key in its scan step only, passes SkillSpector nothing else from
   the job's environment (not the GitHub token, not a base URL), and has a read-only token. It runs
-  nothing from the pull request; SkillSpector reads the files as text and follows no links.
+  nothing from the pull request; SkillSpector reads the files as text, and each link in the copy is
+  a placeholder file, so nothing it reads can lead out of the pull request.
   SkillSpector can also fetch the npm packages a skill's lock file names (`--inspect-dependencies`)
   and follow the external references a skill makes (`--transitive`); the job passes neither, so it fetches
   nothing the pull request names. The `review` job posts what it found, only on lines its own diff
