@@ -151,7 +151,8 @@ file and reports what it tells an agent to do.
   a relay on the runner with a placeholder; the relay adds the key and sends each request to
   `base-url` (or `https://api.openai.com/v1`), and nowhere else. SkillSpector's clients follow
   redirects and keep Anthropic's `x-api-key` header across hosts, so the relay follows none: a
-  redirect is an error, as it is for the review itself. The relay also notes how each model call
+  redirect is an error, as it is for the review itself. It passes on only paths under the base URL's
+  own path, and takes the key out of any answer that repeats it. The relay also notes how each model call
   ended. A call that was still rate-limited after its retries, timed out, answered empty or cut off,
   or got a server error, makes its directory "not fully checked", even when SkillSpector's report
   does not mention it. With `openai`, SkillSpector sends two model calls at a time rather than its

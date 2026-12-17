@@ -39,6 +39,30 @@ export function relayTarget(provider, baseUrl) {
 }
 
 /**
+ * The text with every run of 8 or more characters that also occurs in the key replaced, at any
+ * length. providers.mjs's redactKey does the same for error messages but keeps only their first
+ * 2000 characters; an answer is passed on whole.
+ */
+export function scrubKey(text, key) {
+  if (!key || key.length < 4) return text;
+  if (key.length < 8) return text.split(key).join("[redacted]");
+  const n = 8;
+  const grams = new Set();
+  for (let i = 0; i + n <= key.length; i++) grams.add(key.slice(i, i + n));
+  let hit = null;
+  for (let i = 0; i + n <= text.length; i++) {
+    if (grams.has(text.slice(i, i + n))) (hit ||= new Uint8Array(text.length)).fill(1, i, i + n);
+  }
+  if (!hit) return text;
+  let out = "";
+  for (let i = 0; i < text.length; i++) {
+    if (!hit[i]) out += text[i];
+    else if (i === 0 || !hit[i - 1]) out += "[redacted]";
+  }
+  return out;
+}
+
+/**
  * How one answer ended, by the relay's reading of it. Only "answered" counts as a model call done.
  * @returns {"answered"|"empty"|"cut-off"|"not-json"}
  */
@@ -152,7 +176,9 @@ export async function startRelay({ provider, baseUrl, apiKey, timeoutMs = 300000
       res.end(JSON.stringify({ error: { type: "relay_error", message } }));
     };
     // Only SkillSpector, which holds the token, and only a path under the base.
-    if (!presented(req) || !req.url.startsWith("/") || req.url.startsWith("//")) {
+    // An encoded dot, slash or backslash is refused too: an endpoint that decodes it could climb out
+    // of the base path after the check below. SkillSpector's clients never send one.
+    if (!presented(req) || !req.url.startsWith("/") || req.url.startsWith("//") || /%(?:2e|2f|5c)/i.test(req.url)) {
       record.requests++;
       record.calls.set(`refused:${record.requests}`, "refused");
       return reply(403, "refused by the wolfproof-review relay");
@@ -166,7 +192,9 @@ export async function startRelay({ provider, baseUrl, apiKey, timeoutMs = 300000
       return reply(413, "the request is too large for the wolfproof-review relay");
     }
     const out = new URL(basePath + req.url, base.origin);
-    if (out.origin !== base.origin) {
+    // The resolved path, after "..", "%2e%2e" and the like: still under the base path, on its host.
+    const under = out.pathname === basePath || out.pathname.startsWith(`${basePath}/`);
+    if (out.origin !== base.origin || !under) {
       record.requests++;
       record.calls.set(`refused:${record.requests}`, "refused");
       return reply(403, "refused by the wolfproof-review relay");
@@ -209,8 +237,14 @@ export async function startRelay({ provider, baseUrl, apiKey, timeoutMs = 300000
       const pass = {};
       for (const [k, v] of Object.entries(ures.headers)) if (PASS_RESPONSE.test(k)) pass[k] = v;
       let sent = text;
-      if (status >= 200 && status < 300) end(answerKind(provider, text.toString("utf8")));
-      else {
+      if (status >= 200 && status < 300) {
+        const said = text.toString("utf8");
+        end(answerKind(provider, said));
+        // An endpoint that repeats the key in its answer (a gateway's debug echo) would put it in
+        // SkillSpector's report, and from there in a comment.
+        const scrubbed = scrubKey(said, apiKey);
+        if (scrubbed !== said) sent = Buffer.from(scrubbed);
+      } else {
         end(ending);
         sent = Buffer.from(redactKey(text.toString("utf8"), apiKey));
       }

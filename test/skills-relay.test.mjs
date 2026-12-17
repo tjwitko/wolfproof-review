@@ -11,7 +11,7 @@ import path from "node:path";
 import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { answerKind, relayNotChecked, relayTarget, startRelay as realStartRelay } from "../plugins/wolfproof-review/scripts/skills-relay.mjs";
+import { answerKind, relayNotChecked, relayTarget, scrubKey, startRelay as realStartRelay } from "../plugins/wolfproof-review/scripts/skills-relay.mjs";
 import { renderSkills, validResult } from "../plugins/wolfproof-review/scripts/skills.mjs";
 
 const CLI = fileURLToPath(new URL("../plugins/wolfproof-review/scripts/review.mjs", import.meta.url));
@@ -65,7 +65,9 @@ const ANTHROPIC_OK = { content: [{ type: "text", text: '{"findings": []}' }], st
 function ask(relay, { provider = "openai", token = relay.token, path: p = provider === "openai" ? "/chat/completions" : "/v1/messages", body = '{"q":1}', headers = {}, timeout = 0 } = {}) {
   return new Promise((resolve, reject) => {
     const auth = provider === "openai" ? { authorization: `Bearer ${token}` } : { "x-api-key": token };
-    const req = http.request(`${relay.url}${p}`, { method: "POST", headers: { "content-type": "application/json", ...auth, ...headers } }, (res) => {
+    // The path as given, not resolved by a URL first: a client can send "..".
+    const { hostname, port } = new URL(relay.url);
+    const req = http.request({ host: hostname, port, path: p, method: "POST", headers: { "content-type": "application/json", ...auth, ...headers } }, (res) => {
       const parts = [];
       res.on("data", (c) => parts.push(c));
       res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(parts).toString("utf8") }));
@@ -272,6 +274,66 @@ test("relay: a call the client gave up on, or the endpoint never answered, timed
     await relay.close();
     await team.close();
   }
+});
+
+test("relay: a path that climbs out of the base path is refused and reaches nothing", needsCert, async () => {
+  const team = await endpoint(() => ({ body: OPENAI_OK }));
+  const relay = await startRelay({ provider: "openai", baseUrl: `${team.url}/api/v1`, apiKey: KEY, ca: CERT.cert });
+  try {
+    const out = ["/../../admin/keys", "/chat/../../x", "/..", "/../v1x/chat/completions", "/%2e%2e/admin", "/%2E%2E/admin", "/.%2e/admin", "/..%2fadmin", "/..%2Fadmin", "/..%5cadmin", "/\\..\\..\\admin"];
+    for (const p of out) assert.equal((await ask(relay, { path: p })).status, 403, p);
+    assert.equal(team.seen.length, 0, team.seen.map((x) => x.url).join(" "));
+    assert.deepEqual(relayNotChecked(relay.take()), [`${out.length} of ${out.length} model call(s) did not complete (refused by the relay: ${out.length})`]);
+    // A dot segment that stays under the base path is passed on, resolved.
+    for (const p of ["/./chat/completions", "/x/../chat/completions"]) assert.equal((await ask(relay, { path: p })).status, 200, p);
+    assert.deepEqual(team.seen.map((x) => x.url), ["/api/v1/chat/completions", "/api/v1/chat/completions"]);
+  } finally {
+    await relay.close();
+    await team.close();
+  }
+  // With no base path, any path on the host is under it.
+  const bare = await endpoint(() => ({ body: ANTHROPIC_OK }));
+  const relay2 = await startRelay({ provider: "anthropic", baseUrl: bare.url, apiKey: KEY, ca: CERT.cert });
+  try {
+    assert.equal((await ask(relay2, { provider: "anthropic", path: "/../v1/messages" })).status, 200);
+    assert.deepEqual(bare.seen.map((x) => x.url), ["/v1/messages"]);
+  } finally {
+    await relay2.close();
+    await bare.close();
+  }
+});
+
+test("relay: an answer that repeats the key reaches SkillSpector without it; one that does not is passed as is", needsCert, async () => {
+  const filler = "x".repeat(5000);
+  const answers = [
+    { choices: [{ message: { content: `${filler} debug: Bearer ${KEY}` }, finish_reason: "stop" }] },
+    { choices: [{ message: { content: `${filler} part ${KEY.slice(10, 30)}` }, finish_reason: "stop" }] },
+  ];
+  const team = await endpoint((req, body, n) => (n <= 2 ? { body: answers[n - 1] } : { body: '{"choices":[{"message":{"content":"sk-safe"},"finish_reason":"stop"}]}' }));
+  const relay = await startRelay({ provider: "openai", baseUrl: team.url, apiKey: KEY, ca: CERT.cert });
+  try {
+    for (let i = 0; i < 2; i++) {
+      const r = await ask(relay, { body: `{"q":${i}}` });
+      assert.equal(r.status, 200);
+      for (let j = 0; j + 8 <= KEY.length; j++) assert.ok(!r.body.includes(KEY.slice(j, j + 8)), `answer ${i} holds ${KEY.slice(j, j + 8)}`);
+      assert.ok(r.body.includes("[redacted]") && r.body.includes(filler), "the rest of the answer, past 2000 characters, is kept");
+      assert.ok(JSON.parse(r.body).choices, "still JSON");
+    }
+    const plain = await ask(relay, { body: '{"q":3}' });
+    assert.equal(plain.body, '{"choices":[{"message":{"content":"sk-safe"},"finish_reason":"stop"}]}');
+    assert.deepEqual(relayNotChecked(relay.take()), [], "an answer is still an answer");
+  } finally {
+    await relay.close();
+    await team.close();
+  }
+});
+
+test("scrubKey: every run of 8 or more of the key's characters, anywhere in a long text", () => {
+  const long = `${"a".repeat(3000)}${KEY}${"b".repeat(3000)}${KEY.slice(-12)}`;
+  assert.equal(scrubKey(long, KEY), `${"a".repeat(3000)}[redacted]${"b".repeat(3000)}[redacted]`);
+  assert.equal(scrubKey("nothing here", KEY), "nothing here");
+  assert.equal(scrubKey(`x ${KEY.slice(0, 7)} y`, KEY), `x ${KEY.slice(0, 7)} y`, "seven characters are not a match");
+  assert.equal(scrubKey("a 12345 b", "12345"), "a [redacted] b");
 });
 
 test("relay: an error body never carries the key back to SkillSpector", needsCert, async () => {
