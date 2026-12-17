@@ -112,9 +112,13 @@ test("the skills job: a read-only token, the key in its scan step only, SkillSpe
   assert.doesNotMatch(head, /secrets\./);
   const withKey = steps.filter((st) => st.split("\n").some((l) => /secrets\.(REVIEW|ANTHROPIC)_API_KEY/.test(l) && !/^\s*HAS_KEY:/.test(l)));
   assert.deepEqual(withKey.map((st) => st.split("\n")[0]), ["Scan the agent files"]);
-  // Only Anthropic's own API gets it: with another provider or a base-url, the key is empty.
-  assert.match(withKey[0], /REVIEW_API_KEY: \$\{\{ \(inputs\.provider == 'anthropic' && inputs\.base-url == '' && secrets\.REVIEW_API_KEY\) \|\| \(inputs\.provider == 'anthropic' && inputs\.base-url == '' && secrets\.ANTHROPIC_API_KEY\) \|\| '' \}\}/);
-  assert.match(job, /elif \[ "\$PROVIDER" != anthropic \] \|\| \[ -n "\$BASE_URL" \]; then status=provider/);
+  // The review step's key, by the same expression: the older name only for Anthropic's own API.
+  assert.match(withKey[0], /\n {10}REVIEW_API_KEY: \$\{\{ secrets\.REVIEW_API_KEY \|\| \(inputs\.provider == 'anthropic' && inputs\.base-url == '' && secrets\.ANTHROPIC_API_KEY\) \|\| '' \}\}\n/);
+  // review.mjs is told the provider and base-url, and only a provider the review job refuses is skipped.
+  assert.match(withKey[0], /\n {10}PROVIDER: \$\{\{ inputs\.provider \}\}\n {10}BASE_URL: \$\{\{ inputs\.base-url \}\}\n/);
+  assert.match(withKey[0], /--provider "\$PROVIDER" --base-url "\$BASE_URL" --model "\$MODEL"/);
+  assert.match(job, /elif \[ "\$PROVIDER" != anthropic \] && \[ "\$PROVIDER" != openai \]; then status=provider/);
+  assert.doesNotMatch(job, /-n "\$BASE_URL"/);
   // Every checkout keeps no credentials, and the pull request's history is gone before the scan.
   assert.equal((job.match(/uses: actions\/checkout@/g) || []).length, 3);
   assert.equal((job.match(/persist-credentials: false/g) || []).length, 3);

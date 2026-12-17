@@ -141,9 +141,22 @@ file and reports what it tells an agent to do.
   read by the model, when its leading bytes are the format its name says; a `.woff2` that is really a
   zip is "not fully checked". A directory whose only gaps are those, or paths the skill names but
   does not contain, says the model read every other file in full and lists them.
-- **It needs the `anthropic` provider with no `base-url`**, and uses the same key and `model`. With
-  another provider, a gateway, no key or a fork, the summary says the agent files were not checked
+- **It uses the review's own provider, `base-url`, key and `model`**: `anthropic`, with or without
+  a `base-url`, or `openai` (any OpenAI-compatible endpoint, which needs a `model`). Only
+  `claude-sonnet-5-5` on Anthropic's own API has been measured on the full set of test skills, and
+  models differ in what they miss; with any other model or endpoint the summary names the provider
+  and model and says so. With no key or a fork, the summary says the agent files were not checked
   and names them.
+- **With a `base-url` or the `openai` provider, SkillSpector never holds the key.** It is pointed at
+  a relay on the runner with a placeholder; the relay adds the key and sends each request to
+  `base-url` (or `https://api.openai.com/v1`), and nowhere else. SkillSpector's clients follow
+  redirects and keep Anthropic's `x-api-key` header across hosts, so the relay follows none: a
+  redirect is an error, as it is for the review itself. The relay also notes how each model call
+  ended. A call that was still rate-limited after its retries, timed out, answered empty or cut off,
+  or got a server error, makes its directory "not fully checked", even when SkillSpector's report
+  does not mention it. With `openai`, SkillSpector sends two model calls at a time rather than its
+  default ten, since a burst of ten draws 429s from most providers; a large skill takes longer. On a
+  free tier that limits hard, still expect "not fully checked" often.
 - **Cost and time:** about 20 to 30 seconds for a small skill, and up to 7 minutes for the
   largest measured (Anthropic's Office skills). The job stops scanning after 22 minutes and says which
   directories it did not reach.
@@ -304,7 +317,8 @@ The workflow has three jobs.
 - **`skills`** runs only when the pull request touches agent files. It installs SkillSpector from
   its pinned commit, every dependency from that commit's lock file by hash, and has it read a copy
   of each directory. It holds the key in its scan step only, passes SkillSpector nothing else from
-  the job's environment (not the GitHub token, not a base URL), and has a read-only token. It runs
+  the job's environment (not the GitHub token), and has a read-only token. With a `base-url` or the
+  `openai` provider the key stays with the relay described under [Agent files](#agent-files). It runs
   nothing from the pull request; SkillSpector reads the files as text, and each link in the copy is
   a placeholder file, so nothing it reads can lead out of the pull request.
   SkillSpector can also fetch the npm packages a skill's lock file names (`--inspect-dependencies`)

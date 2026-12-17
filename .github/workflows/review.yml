@@ -207,10 +207,10 @@ jobs:
           git -C pr-head ls-files -z > "$RUNNER_TEMP/skills-files.txt"
           rm -rf pr-head/.git
           node "$CLI" skills-plan --diff "$RUNNER_TEMP/skills-diff.patch" --files "$RUNNER_TEMP/skills-files.txt" --ignore "$IGNORE" --out "$RUNNER_TEMP/wolfproof-skills/plan.json"
-          # SkillSpector is given the key as ANTHROPIC_API_KEY, for Anthropic's own API only.
+          # anthropic or openai, with or without a base-url; the review job refuses any other provider.
           if [ "$(jq '.units | length' "$RUNNER_TEMP/wolfproof-skills/plan.json")" = 0 ]; then status=none
           elif [ "$FORK" = "true" ]; then status=fork
-          elif [ "$PROVIDER" != anthropic ] || [ -n "$BASE_URL" ]; then status=provider
+          elif [ "$PROVIDER" != anthropic ] && [ "$PROVIDER" != openai ]; then status=provider
           elif [ "$HAS_KEY" != "true" ]; then status=no-key
           else status=run
           fi
@@ -238,20 +238,24 @@ jobs:
         if: steps.plan.outputs.status == 'run'
         run: uv sync --frozen --no-dev --project .skillspector
 
-      # The key is in this step's environment and no other. review.mjs passes SkillSpector the key,
-      # the provider and the model, and a few variables such as PATH; not the GitHub token, not a
-      # base URL.
+      # The key is in this step's environment and no other, the same key the review step gets.
+      # review.mjs passes SkillSpector the provider, the model and a few variables such as PATH, not
+      # the GitHub token. With the anthropic provider and no base-url it passes the key too. Otherwise
+      # SkillSpector gets the address of a relay on this runner and a placeholder key: the relay holds
+      # the key, sends it only to base-url (or the provider's own API), and follows no redirect.
       - name: Scan the agent files
         if: steps.plan.outputs.status != '' && steps.plan.outputs.status != 'none'
         timeout-minutes: 25
         env:
-          REVIEW_API_KEY: ${{ (inputs.provider == 'anthropic' && inputs.base-url == '' && secrets.REVIEW_API_KEY) || (inputs.provider == 'anthropic' && inputs.base-url == '' && secrets.ANTHROPIC_API_KEY) || '' }}
+          REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY || (inputs.provider == 'anthropic' && inputs.base-url == '' && secrets.ANTHROPIC_API_KEY) || '' }}
           STATUS: ${{ steps.plan.outputs.status }}
+          PROVIDER: ${{ inputs.provider }}
+          BASE_URL: ${{ inputs.base-url }}
           MODEL: ${{ inputs.model }}
         run: |
           if [ "$STATUS" = run ]; then
             node "$CLI" skills-scan --plan "$RUNNER_TEMP/wolfproof-skills/plan.json" --repo pr-head --skillspector .skillspector/.venv/bin/skillspector \
-              --model "$MODEL" --minutes 22 --out "$RUNNER_TEMP/wolfproof-skills/skills.json"
+              --provider "$PROVIDER" --base-url "$BASE_URL" --model "$MODEL" --minutes 22 --out "$RUNNER_TEMP/wolfproof-skills/skills.json"
           else
             node "$CLI" skills-scan --plan "$RUNNER_TEMP/wolfproof-skills/plan.json" --status "$STATUS" --out "$RUNNER_TEMP/wolfproof-skills/skills.json"
           fi

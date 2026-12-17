@@ -12,8 +12,8 @@
 //   review.mjs summary  --sorted F [--status STATUS] [--run F] [--check F] [--note TEXT] [--on-unfinished warn|fail] [--post]
 //                       [--skills-plan F [--skills F] [--skills-posted F] [--skills-status STATUS]]
 //   review.mjs skills-plan --diff F --files F --out F [--ignore GLOBS]
-//   review.mjs skills-scan --plan F --out F (--status no-key|fork|provider | --repo D --skillspector BIN [--model M] [--minutes N] [--reports DIR])
-//                                                    (REVIEW_API_KEY; SKILLSPECTOR_PROVIDER, default anthropic)
+//   review.mjs skills-scan --plan F --out F (--status no-key|fork|provider | --repo D --skillspector BIN
+//                       [--provider P] [--base-url U] [--model M] [--minutes N] [--reports DIR])    (REVIEW_API_KEY)
 //   review.mjs skills-post --skills F --diff F --head SHA --out F     (the same variables as existing)
 //   review.mjs outcome  --plan STATUS [--run F] [--on-unfinished warn|fail]      (GITHUB_OUTPUT, when set)
 //   review.mjs local    [base] [--no-scan]           (wolfproof: node_modules/wolfproof, else WOLFPROOF_BIN,
@@ -32,11 +32,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { sortFindings, auditFindings, renderSummary, buildPrompt, buildAuditPrompt, offDiff, parseDiff, changedFromPatches, diffDisagreement, localDirName, STAMP, wolfproofCommand, reviewOutcome, finalStatus, setupRoot, scanTimeout, scanNote, ignoredBy } from "./lib.mjs";
-import { SKILLSPECTOR, planUnits, changedPaths, stageUnit, readReport, headIn, inlineFindings, commentBody, fingerprint, renderSkills, validResult } from "./skills.mjs";
+import { SKILLSPECTOR, SKILLS_MEASURED, planUnits, changedPaths, stageUnit, readReport, headIn, inlineFindings, commentBody, fingerprint, renderSkills, validResult } from "./skills.mjs";
 import { installWolfproof, installedTags, missingTools } from "./setup.mjs";
 import { botReviewComments, postInlineComment, pullFiles, upsertSummary } from "./github.mjs";
 import { makeTools, runReview, logSafe } from "./agent.mjs";
 import { adapter } from "./providers.mjs";
+import { relayTarget, relayNotChecked, startRelay } from "./skills-relay.mjs";
 
 const PLUGIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const LARGE_CHANGE = 1500;
@@ -286,19 +287,67 @@ function skillsPlan(o) {
 }
 
 // SkillSpector is given what it needs and nothing else: not the GitHub token, not the runner's
-// environment. The key goes to it as ANTHROPIC_API_KEY, for its anthropic provider.
-function skillspectorEnv(env, model) {
+// environment. With the anthropic provider and no base-url it gets the key as ANTHROPIC_API_KEY and
+// calls Anthropic's own API. Otherwise it is pointed at the relay (skills-relay.mjs) with the relay's
+// placeholder key, and the relay holds the real one: anthropic with a base-url as ANTHROPIC_BASE_URL,
+// openai as SkillSpector's openai_compatible provider.
+function skillspectorEnv(env, { provider, model, relay }) {
   const out = {};
   for (const k of ["PATH", "HOME", "USER", "LOGNAME", "LANG", "TMPDIR"]) if (env[k]) out[k] = env[k];
-  out.SKILLSPECTOR_PROVIDER = env.SKILLSPECTOR_PROVIDER || "anthropic";
-  out.SKILLSPECTOR_MODEL = model || env.SKILLSPECTOR_MODEL || "claude-sonnet-5-5";
-  if (env.REVIEW_API_KEY) out.ANTHROPIC_API_KEY = env.REVIEW_API_KEY;
+  out.SKILLSPECTOR_MODEL = model;
+  if (provider === "openai") {
+    out.SKILLSPECTOR_PROVIDER = "openai_compatible";
+    out.SKILLSPECTOR_COMPAT_BASE_URL = relay.url;
+    out.SKILLSPECTOR_COMPAT_API_KEY = relay.token;
+    // SkillSpector sends up to 10 model calls at once by default, which an OpenAI-compatible
+    // provider's rate limit answers with 429s until calls fail. Two at a time, set here, never
+    // taken from the runner.
+    out.SKILLSPECTOR_MAX_LLM_CONCURRENCY = "2";
+  } else {
+    out.SKILLSPECTOR_PROVIDER = "anthropic";
+    if (relay) {
+      out.ANTHROPIC_BASE_URL = relay.url;
+      out.ANTHROPIC_API_KEY = relay.token;
+    } else if (env.REVIEW_API_KEY) out.ANTHROPIC_API_KEY = env.REVIEW_API_KEY;
+  }
   return out;
 }
 
-function skillsScan(o) {
+/** SkillSpector, run to its end or to the deadline. spawnSync would stop the relay answering it. */
+function runScan(bin, args, { env, timeout }) {
+  return new Promise((resolve) => {
+    let stderr = "";
+    let timedOut = false;
+    let child;
+    try {
+      child = spawn(bin, args, { env, stdio: ["ignore", "ignore", "pipe"] });
+    } catch (err) {
+      return resolve({ status: null, stderr, error: err });
+    }
+    child.stderr.on("data", (c) => {
+      stderr = (stderr + c).slice(-64 * 1024);
+    });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGTERM");
+    }, Math.max(1, timeout));
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      resolve({ status: null, stderr, error: err });
+    });
+    child.on("close", (status) => {
+      clearTimeout(timer);
+      resolve({ status, stderr, error: timedOut ? { code: "ETIMEDOUT" } : undefined });
+    });
+  });
+}
+
+async function skillsScan(o) {
   need(o, "plan", "out");
   const plan = readJson(o.plan) || { units: [], over: [] };
+  const provider = typeof o.provider === "string" && o.provider ? o.provider : "anthropic";
+  const baseUrl = typeof o["base-url"] === "string" ? o["base-url"] : "";
+  const model = (typeof o.model === "string" && o.model) || (provider === "anthropic" ? SKILLS_MEASURED.model : "");
   const base = { tool: "skillspector", version: SKILLSPECTOR.version, commit: SKILLSPECTOR.commit };
   if (typeof o.status === "string" && o.status !== "run") {
     writeFileSync(o.out, JSON.stringify({ ...base, status: o.status, units: [] }, null, 2) + "\n");
@@ -306,33 +355,51 @@ function skillsScan(o) {
     return;
   }
   need(o, "repo", "skillspector");
-  const env = skillspectorEnv(process.env, typeof o.model === "string" ? o.model : "");
+  const measured = provider === SKILLS_MEASURED.provider && !baseUrl && model === SKILLS_MEASURED.model;
+  const ran = { ...base, status: "ran", provider, model, gateway: Boolean(baseUrl), measured };
+  // A setup the scan cannot run with is said on every directory, as a check that did not complete.
+  let setupError = "";
+  if (provider !== "anthropic" && provider !== "openai") setupError = `the skills check runs with the anthropic or openai provider, not "${provider}"`;
+  else if (!model) setupError = `the ${provider} provider needs a model`;
+  else if (provider === "openai" || baseUrl) {
+    setupError = relayTarget(provider, baseUrl).error || (process.env.REVIEW_API_KEY ? "" : "the skills job has no API key");
+  }
+  let relay = null;
+  if (!setupError && (provider === "openai" || baseUrl)) {
+    try {
+      relay = await startRelay({ provider, baseUrl, apiKey: process.env.REVIEW_API_KEY });
+    } catch (err) {
+      setupError = `the relay to the model endpoint could not start (${err.code || err.message})`;
+    }
+  }
+  const env = setupError ? null : skillspectorEnv(process.env, { provider, model, relay });
   const deadline = Date.now() + Number(o.minutes || 25) * 60 * 1000;
   const work = mkdtempSync(path.join(os.tmpdir(), "wolfproof-skills-"));
   const units = [];
   try {
-    plan.units.forEach((unit, n) => {
+    for (const [n, unit] of plan.units.entries()) {
       const staged = path.join(work, `unit-${n}`, "skill");
       const report = path.join(work, `unit-${n}.json`);
       let st;
-      let error;
-      try {
-        st = stageUnit(o.repo, unit, staged);
-      } catch (err) {
-        error = `the directory could not be copied for scanning (${err.code || err.message})`;
+      let error = setupError;
+      if (!error) {
+        try {
+          st = stageUnit(o.repo, unit, staged);
+        } catch (err) {
+          error = `the directory could not be copied for scanning (${err.code || err.message})`;
+        }
       }
       const left = deadline - Date.now();
+      let calls = [];
       if (error || st.tooLarge) {
         // nothing to run
       } else if (left <= 0) error = "the skills job ran out of time before this directory";
       else {
         const started = Date.now();
-        const r = spawnSync(o.skillspector, ["scan", staged, "--format", "json", "--output", report], {
-          env,
-          encoding: "utf8",
-          timeout: left,
-          maxBuffer: 64 * 1024 * 1024,
-        });
+        relay?.take();
+        const r = await runScan(o.skillspector, ["scan", staged, "--format", "json", "--output", report], { env, timeout: left });
+        // What the relay saw: a call that ended without an answer is not checked, whatever the report says.
+        if (relay) calls = relayNotChecked(relay.take());
         if (r.error?.code === "ETIMEDOUT") error = "SkillSpector did not finish in the time the skills job has";
         else if (r.error) error = `SkillSpector could not start (${r.error.code || r.error.message})`;
         else if (!existsSync(report)) {
@@ -348,14 +415,15 @@ function skillsScan(o) {
         mkdirSync(o.reports, { recursive: true });
         writeFileSync(path.join(o.reports, `${String(n).padStart(2, "0")}-${(unit.root || "root").replace(/[^A-Za-z0-9._-]+/g, "_")}.json`), readFileSync(report));
       }
-      const result = readReport(error || st.tooLarge ? null : readJson(report), { unit, staged: st, error, head: (p) => headIn(staged, p) });
+      const result = readReport(error || st?.tooLarge ? null : readJson(report), { unit, staged: st, error, calls, head: (p) => headIn(staged, p) });
       units.push({ root: unit.root, kind: unit.kind, changed: unit.changed, ...result });
       console.log(`    ${result.status}: ${result.findings.length} finding(s) at HIGH or CRITICAL${result.notChecked.length ? `; not checked: ${logSafe(result.notChecked.join("; "))}` : ""}`);
-    });
+    }
   } finally {
     rmSync(work, { recursive: true, force: true });
+    await relay?.close();
   }
-  writeFileSync(o.out, JSON.stringify({ ...base, status: "ran", units }, null, 2) + "\n");
+  writeFileSync(o.out, JSON.stringify({ ...ran, units }, null, 2) + "\n");
 }
 
 async function skillsPost(o) {

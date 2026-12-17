@@ -28,6 +28,10 @@ export const SKILLSPECTOR = {
   commit: "9af01233e8f77a83c230829787e243e56d5c24e7",
 };
 
+// The model the check was measured with, and where: 26 planted and 27 legitimate skills, one run
+// each, on Anthropic's own API. Any other model, or any other endpoint, has not been.
+export const SKILLS_MEASURED = { provider: "anthropic", model: "claude-sonnet-5-5" };
+
 export const SEMANTIC = /^(SDI|SQP|SSD)-\d+$/;
 export const REPORTED = new Set(["HIGH", "CRITICAL"]);
 export const SEMANTIC_ANALYZERS = ["semantic_developer_intent", "semantic_quality_policy", "semantic_security_discovery"];
@@ -527,14 +531,15 @@ export function mediaKind(name, head) {
 /**
  * What one SkillSpector report says about one unit.
  * @param {object|null} report SkillSpector's JSON report, or null when there is none
- * @param {{unit: {root: string}, staged?: ReturnType<typeof stageUnit>, error?: string, head?: (p: string) => Buffer|null}} ctx
+ * @param {{unit: {root: string}, staged?: ReturnType<typeof stageUnit>, error?: string, calls?: string[], head?: (p: string) => Buffer|null}} ctx
+ *   calls: what the relay saw of the model calls that did not complete (skills-relay.mjs)
  *   head: the first bytes of a file in the scanned copy, by its path there, or null when unreadable
  * @returns {{status: "checked"|"partial"|"unchecked", findings: Array<object>, notChecked: string[], unresolved: string[], media: string[]}}
  *   unchecked: the model's check did not cover everything (notChecked says what); partial: it read
  *   every other file in full, and left out only binary media (media) or could not resolve what a
  *   file names (unresolved); checked: neither.
  */
-export function readReport(report, { unit, staged, error, head = () => null }) {
+export function readReport(report, { unit, staged, error, calls = [], head = () => null }) {
   const notChecked = [];
   const unresolved = [];
   const media = [];
@@ -553,6 +558,8 @@ export function readReport(report, { unit, staged, error, head = () => null }) {
     if (staged.tooLarge) notChecked.push(`the directory is over ${MAX_UNIT_BYTES / 1024 / 1024} MB, so it was not scanned`);
   }
   if (staged?.tooLarge) return { status: "unchecked", findings, notChecked, unresolved, media };
+  // Seen by the relay, not taken from the report: a call SkillSpector dropped without a record.
+  notChecked.push(...calls);
   if (error || !report || typeof report !== "object") {
     notChecked.unshift(error ? clip(error, 300) : "SkillSpector wrote no report");
     return { status: "unchecked", findings, notChecked, unresolved, media };
@@ -560,11 +567,14 @@ export function readReport(report, { unit, staged, error, head = () => null }) {
   const meta = report.metadata || {};
   const ac = report.analysis_completeness || {};
   if (report.execution_successful === false) notChecked.push("SkillSpector reports that the scan did not run to its end");
-  if (meta.llm_requested !== true || meta.llm_available === false) notChecked.push("SkillSpector ran without its model");
   const tried = Number(meta.llm_calls_attempted ?? 0);
   const done = Number(meta.llm_calls_succeeded ?? 0);
+  // SkillSpector sets llm_available false after any model call fails, so where calls were made the
+  // count says what happened, and "without its model" would not be true.
+  if (meta.llm_requested !== true || (meta.llm_available === false && tried === 0)) notChecked.push("SkillSpector ran without its model");
   if (tried === 0) notChecked.push("no model call was made");
   else if (done !== tried) notChecked.push(`${tried - done} of ${tried} model calls failed`);
+  else if (meta.llm_available === false) notChecked.push("SkillSpector reports its model unavailable, though its model calls succeeded");
   const statuses = Array.isArray(ac.analyzer_statuses) ? ac.analyzer_statuses : [];
   for (const id of SEMANTIC_ANALYZERS) {
     const s = statuses.find((a) => a.analyzer_id === id);
@@ -638,6 +648,10 @@ export function validResult(r) {
   const units = (Array.isArray(r.units) ? r.units : []).filter((u) => u && typeof u === "object" && typeof u.root === "string").slice(0, MAX_UNITS);
   return {
     status: clip(r.status, 40),
+    provider: str(r.provider, 20),
+    model: str(r.model, 100),
+    gateway: r.gateway === true,
+    measured: r.measured === true,
     units: units.map((u) => ({
       root: u.root,
       kind: str(u.kind, 20),
@@ -740,12 +754,21 @@ export function renderSkills(plan, result, { status, inline = new Set() } = {}) 
   const why = {
     "no-key": "this repository has no API key for the review",
     fork: "a pull request from a fork gets no secrets",
-    provider: "the check runs only with the anthropic provider and no `base-url`",
+    provider: "the check runs with the anthropic or openai provider",
     "no-result": "the skills job left no result; see its log",
   }[status || (result ? "" : "no-result")];
   if (why) {
     out.push(`**Not checked:** ${why}. This change touches agent files in ${plan.units.concat(plan.over).map(name).join(", ")}; review them by hand.`);
     return out.join("\n");
+  }
+  if (result.measured !== true) {
+    const model = result.model ? code(result.model) : "a model it did not name";
+    const provider = result.provider ? `the ${code(result.provider)} provider` : "a provider it did not name";
+    const where = result.gateway ? " through the workflow's `base-url`" : "";
+    out.push(
+      `SkillSpector's check ran with ${model} on ${provider}${where}. Only ${code(SKILLS_MEASURED.model)} on Anthropic's own API has been measured on the full set of planted and legitimate test skills, and models differ in what they miss, so a directory without findings says less here.`,
+      ""
+    );
   }
   const byRoot = new Map((result.units || []).map((u) => [`${u.kind}:${u.root}`, u]));
   for (const u of plan.units) {
