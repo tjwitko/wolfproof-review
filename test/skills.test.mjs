@@ -538,6 +538,56 @@ test("readReport: a scan whose model calls failed (a key the API refused) is not
   assert.ok(!r.notChecked.some((x) => /failed on 2 item/.test(x)), "a failed step is said once");
 });
 
+test("readReport: a model that failed on some calls is said as the count of them, not as no model", () => {
+  // SkillSpector v2.13.9 sets llm_available false once any call fails. DeepSeek V4.1 Flash on
+  // OpenRouter, Anthropic's xlsx skill: 3 of 5 succeeded, two answers cut off (status 200).
+  const semantic = (id, status = "completed") => ({ analyzer_id: id, status, failed: 0 });
+  const steps = [semantic("semantic_developer_intent", "degraded"), semantic("semantic_quality_policy"), semantic("semantic_security_discovery")];
+  const truncated = readReport(
+    report({
+      metadata: { llm_requested: true, llm_available: false, llm_calls_attempted: 5, llm_calls_succeeded: 3 },
+      analysis_completeness: {
+        is_complete: false,
+        analyzer_statuses: steps,
+        ledger_exceptions: [{ outcome: "failed", phase: "semantic", reason_code: "llm_response_truncated", path: "scripts/base.py" }],
+      },
+    }),
+    { unit: { root: "s" } },
+  );
+  assert.equal(truncated.status, "unchecked");
+  assert.ok(truncated.notChecked.includes("2 of 5 model calls failed"), truncated.notChecked.join(" | "));
+  assert.ok(truncated.notChecked.includes("`s/scripts/base.py`: llm_response_truncated"));
+  assert.ok(!truncated.notChecked.some((x) => /without its model/.test(x)), truncated.notChecked.join(" | "));
+
+  // A call rate-limited past its retries (429 from the provider, three retries), on a run whose
+  // other calls answered: GPT-6.2 Sol on OpenRouter. SkillSpector counts it failed.
+  const limited = readReport(
+    report({
+      execution_successful: false,
+      metadata: { llm_requested: true, llm_available: true, llm_calls_attempted: 4, llm_calls_succeeded: 2 },
+      analysis_completeness: { is_complete: false, analyzer_statuses: [steps[1], semantic("semantic_developer_intent", "failed"), semantic("semantic_security_discovery", "failed")] },
+    }),
+    { unit: { root: "s" } },
+  );
+  assert.equal(limited.status, "unchecked");
+  assert.ok(limited.notChecked.includes("2 of 4 model calls failed"), limited.notChecked.join(" | "));
+
+  // Every call failed: still the count, not "without its model".
+  const none = readReport(report({ metadata: { llm_requested: true, llm_available: false, llm_calls_attempted: 5, llm_calls_succeeded: 0 } }), { unit: { root: "s" } });
+  assert.ok(none.notChecked.includes("5 of 5 model calls failed"));
+  assert.ok(!none.notChecked.some((x) => /without its model/.test(x)), none.notChecked.join(" | "));
+
+  // No call made, and the model said unavailable: without its model, as before.
+  const off = readReport(report({ metadata: { llm_requested: true, llm_available: false, llm_calls_attempted: 0, llm_calls_succeeded: 0 } }), { unit: { root: "s" } });
+  assert.ok(off.notChecked.includes("SkillSpector ran without its model"));
+  assert.ok(off.notChecked.includes("no model call was made"));
+
+  // Unavailable with every call answered says so, and is not clean.
+  const odd = readReport(report({ metadata: { llm_requested: true, llm_available: false, llm_calls_attempted: 3, llm_calls_succeeded: 3 } }), { unit: { root: "s" } });
+  assert.equal(odd.status, "unchecked");
+  assert.deepEqual(odd.notChecked, ["SkillSpector reports its model unavailable, though its model calls succeeded"]);
+});
+
 test("readReport: each way a scan leaves something unread is not checked", () => {
   const cases = [
     [{ metadata: { llm_requested: false } }, "SkillSpector ran without its model"],
@@ -684,7 +734,7 @@ test("renderSkills: what was not checked is said, in the two wordings, and nothi
   assert.doesNotMatch(hostile, /<\/details>|<img|@octocat|(?<!\\)\[click/);
   assert.ok(hostile.includes("(`https://evil.example.net`)"), hostile);
   assert.ok(hostile.includes("`h/a[1].md` is a link, not followed"), hostile);
-  for (const [status, why] of [["no-key", /no API key/], ["fork", /fork/], ["provider", /anthropic provider/], [undefined, /left no result/]]) {
+  for (const [status, why] of [["no-key", /no API key/], ["fork", /fork/], ["provider", /anthropic or openai provider/], [undefined, /left no result/]]) {
     const o = renderSkills(plan, null, { status });
     assert.match(o, /\*\*Not checked:\*\*/);
     assert.match(o, why);

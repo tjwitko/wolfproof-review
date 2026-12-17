@@ -22,13 +22,14 @@ jobs:
           node-version: 22
       - run: node --test 'test/*.test.mjs'
 
-  # The agent-file check's install, as the review workflow does it, and one scan without a model
-  # read through review.mjs. Free: no key, no model call. It catches a pin or lock file that no
-  # longer installs before a pull request that touches agent files does.
+  # The agent-file check's install, as the review workflow does it, one scan without a model read
+  # through review.mjs, and scans through the relay against stand-in endpoints. Free: no key, no
+  # model call. It catches a pin or lock file that no longer installs before a pull request that
+  # touches agent files does, and a SkillSpector whose client gets past the relay.
   skillspector:
     name: skillspector
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -68,6 +69,12 @@ jobs:
             // Without its model the scan read nothing the way a review needs: never a pass.
             if (r.status !== "unchecked" || !r.notChecked.includes("SkillSpector ran without its model")) process.exit(1);
           ' "$out/report.json"
+      # The scan with its model on, through the relay a team's own endpoint gets, against endpoints on
+      # this runner that rate-limit every request, answer empty, or redirect to another host. Still no
+      # key and no model call: each must end "not checked" for the relay's reason, every request must
+      # reach only the endpoint, and the redirect's target nothing.
+      - name: Scan through the relay against failing endpoints
+        run: node test/skillspector-live.mjs .skillspector/.venv/bin/skillspector
 
   lint:
     name: lint
