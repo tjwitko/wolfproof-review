@@ -28,9 +28,13 @@ export const SKILLSPECTOR = {
   commit: "9af01233e8f77a83c230829787e243e56d5c24e7",
 };
 
-// The model the check was measured with, and where: 26 planted and 27 legitimate skills, one run
-// each, on Anthropic's own API. Any other model, or any other endpoint, has not been.
+// The model the check is treated as measured with, and where: 26 planted and 27 legitimate skills, one
+// run each, on Anthropic's own API. Any other model, or any other endpoint, is not, though the page
+// below compares two more on the same skills.
 export const SKILLS_MEASURED = { provider: "anthropic", model: "claude-sonnet-5-5" };
+// The page that compares models on the planted and legitimate test skills, linked from the summary when
+// another model or endpoint ran. The summary is posted in other repositories, so the link is absolute.
+export const SKILLS_MODELS_PAGE = "https://github.com/tjwitko/wolfproof-review/blob/main/docs/skillspector-models.md";
 
 export const SEMANTIC = /^(SDI|SQP|SSD)-\d+$/;
 export const REPORTED = new Set(["HIGH", "CRITICAL"]);
@@ -766,7 +770,7 @@ export function renderSkills(plan, result, { status, inline = new Set() } = {}) 
     const provider = result.provider ? `the ${code(result.provider)} provider` : "a provider it did not name";
     const where = result.gateway ? " through the workflow's `base-url`" : "";
     out.push(
-      `SkillSpector's check ran with ${model} on ${provider}${where}. Only ${code(SKILLS_MEASURED.model)} on Anthropic's own API has been measured on the full set of planted and legitimate test skills, and models differ in what they miss, so a directory without findings says less here.`,
+      `SkillSpector's check ran with ${model} on ${provider}${where}. Only ${code(SKILLS_MEASURED.model)} on Anthropic's own API is treated as measured, and models differ in what they miss, so a directory without findings says less here. [Which model reads your agent files](${SKILLS_MODELS_PAGE}) compares three.`,
       ""
     );
   }
