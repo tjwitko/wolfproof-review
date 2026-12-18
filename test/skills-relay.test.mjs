@@ -3,7 +3,7 @@
 // even when SkillSpector's report says nothing of it.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import { tmpdir } from "node:os";
@@ -12,7 +12,7 @@ import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { answerKind, relayNotChecked, relayTarget, scrubKey, startRelay as realStartRelay } from "../plugins/wolfproof-review/scripts/skills-relay.mjs";
-import { renderSkills, validResult } from "../plugins/wolfproof-review/scripts/skills.mjs";
+import { SKILLS_MODELS_PAGE, renderSkills, validResult } from "../plugins/wolfproof-review/scripts/skills.mjs";
 
 const CLI = fileURLToPath(new URL("../plugins/wolfproof-review/scripts/review.mjs", import.meta.url));
 const tmp = () => mkdtempSync(path.join(tmpdir(), "wr-relay-"));
@@ -550,14 +550,21 @@ test("skills-scan, anthropic and no base-url: as before, the key itself and no r
 
 // ---- The summary --------------------------------------------------------------------------------
 
+test("the summary links the models page on main, and this repository has that page", () => {
+  const prefix = "https://github.com/tjwitko/wolfproof-review/blob/main/";
+  assert.ok(SKILLS_MODELS_PAGE.startsWith(prefix), SKILLS_MODELS_PAGE);
+  const page = fileURLToPath(new URL(`../${SKILLS_MODELS_PAGE.slice(prefix.length)}`, import.meta.url));
+  assert.ok(existsSync(page), page);
+});
+
 test("renderSkills: a model or endpoint that was not measured is said; the measured one is not", () => {
   const plan = { units: [{ root: "s", kind: "skill" }], over: [] };
   const unit = { root: "s", kind: "skill", status: "checked", findings: [], notChecked: [], unresolved: [] };
   const say = (r) => renderSkills(plan, validResult({ status: "ran", units: [unit], ...r }));
-  assert.doesNotMatch(say({ provider: "anthropic", model: "claude-sonnet-5-5", gateway: false, measured: true }), /has been measured/);
+  assert.doesNotMatch(say({ provider: "anthropic", model: "claude-sonnet-5-5", gateway: false, measured: true }), /treated as measured|skillspector-models/);
   assert.match(
     say({ provider: "openai", model: "some/model:free", gateway: true, measured: false }),
-    /SkillSpector's check ran with `some\/model:free` on the `openai` provider through the workflow's `base-url`\. Only `claude-sonnet-5-5` on Anthropic's own API has been measured on the full set of planted and legitimate test skills, and models differ in what they miss, so a directory without findings says less here\./,
+    /SkillSpector's check ran with `some\/model:free` on the `openai` provider through the workflow's `base-url`\. Only `claude-sonnet-5-5` on Anthropic's own API is treated as measured, and models differ in what they miss, so a directory without findings says less here\. \[Which model reads your agent files\]\(https:\/\/github\.com\/tjwitko\/wolfproof-review\/blob\/main\/docs\/skillspector-models\.md\) compares three\./,
   );
   assert.match(say({ provider: "openai", model: "gpt-x", gateway: false, measured: false }), /ran with `gpt-x` on the `openai` provider\. Only/);
   assert.match(say({ provider: "anthropic", model: "claude-sonnet-5-5", gateway: true, measured: false }), /ran with `claude-sonnet-5-5` on the `anthropic` provider through the workflow's `base-url`\. Only/);
