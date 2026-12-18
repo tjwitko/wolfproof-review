@@ -143,7 +143,7 @@ file and reports what it tells an agent to do.
   does not contain, says the model read every other file in full and lists them.
 - **It uses the review's own provider, `base-url`, key and `model`**: `anthropic`, with or without
   a `base-url`, or `openai` (any OpenAI-compatible endpoint, which needs a `model`). Only
-  `claude-sonnet-5-5` on Anthropic's own API has been measured on the full set of test skills, and
+  `claude-sonnet-5-5` on Anthropic's own API is treated as measured, and
   models differ in what they miss, what they wrongly flag and what they cost: see [which model reads
   your agent files](docs/skillspector-models.md) for three models side by side. With any other
   model or endpoint the summary names the provider and model and says so. With no key or a fork, the summary says the agent files were not checked

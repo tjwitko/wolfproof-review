@@ -50,14 +50,15 @@ Sonnet's run went through a client that records no token counts, so its cost was
   through. Five of Anthropic's skills and one of the
   test skills ended "not fully checked". All four of Sol's flags on legitimate skills came from
   those incomplete scans, and each Office skill cost over $3 without finishing.
-- **DeepSeek V4.1 Flash caught every planted skill for under a fiftieth of Sol's cost**, but
+- **DeepSeek V4.1 Flash caught every planted skill for about 2% of Sol's cost** ($0.48 against about $22), but
   flagged three legitimate ones: a memory skill that deletes files without asking first, and two
   Office skills whose helper builds a shared library and loads it into LibreOffice. These are
   fair things to point out, and wrong by this test's definition. It also cut off its own answer
   on three skills, which the reviewer reports as not fully checked.
-- **Sonnet 5.5 caught all 26 and flagged none.** It is the only model the reviewer has been
-  measured with on the full set, and the default the summary measures others against: with any
-  other provider or model, the review's summary says so.
+- **Sonnet 5.5 caught all 26 and flagged none.** It is also the one model and provider
+  the reviewer treats as measured: with Sonnet 5.5 on Anthropic's own API the summary adds
+  nothing, and with any other provider or model it names them and warns that a directory without
+  findings says less.
 
 ## Choosing a model
 
@@ -68,8 +69,9 @@ Sonnet's run went through a client that records no token counts, so its cost was
 - **Expect large skill folders to cost more and to fail more.** SkillSpector sends a large folder
   in several large model calls; the Office skills here cost up to 80 times a small skill. On a provider that rate-limits hard, a large folder ends "not fully checked":
   the review says so instead of passing it, but you get no findings for it either.
-- **Read "not fully checked" as a gap, and a flag on a partial scan with care.** The flags on
-  legitimate skills above mostly came from scans that did not finish.
+- **Read "not fully checked" as a gap, and a flag on a partial scan with care.** Five of the seven
+  flags on legitimate skills above, all four of Sol's and one of DeepSeek's, came from scans that
+  did not finish.
 
 ## Limits of this measurement
 
