@@ -144,8 +144,9 @@ file and reports what it tells an agent to do.
 - **It uses the review's own provider, `base-url`, key and `model`**: `anthropic`, with or without
   a `base-url`, or `openai` (any OpenAI-compatible endpoint, which needs a `model`). Only
   `claude-sonnet-5-5` on Anthropic's own API has been measured on the full set of test skills, and
-  models differ in what they miss; with any other model or endpoint the summary names the provider
-  and model and says so. With no key or a fork, the summary says the agent files were not checked
+  models differ in what they miss, what they wrongly flag and what they cost: see [which model reads
+  your agent files](docs/skillspector-models.md) for three models side by side. With any other
+  model or endpoint the summary names the provider and model and says so. With no key or a fork, the summary says the agent files were not checked
   and names them.
 - **With a `base-url` or the `openai` provider, SkillSpector never holds the key.** It is pointed at
   a relay on the runner with a placeholder; the relay adds the key and sends each request to
