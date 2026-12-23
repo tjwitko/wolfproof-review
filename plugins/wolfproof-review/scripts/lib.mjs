@@ -579,7 +579,46 @@ export function auditFindings({ result, files, root = "", ignore = [], meta = {}
     files: files.length,
     counts: { blocking: count("blocking"), advisory: count("advisory"), ignored: sorted.counts.ignored },
     findings,
+    advisoryGroups: advisoryGroups(findings),
   };
+}
+
+// A scanner line run per directory names it in parentheses: "checkov (_terraform/dynamodb): 12 finding(s)".
+const PLACED = /^([a-z][a-z0-9_ -]*?) \(([^()\n]+)\):\s/i;
+const HOW_MANY = /:\s(\d+)\s(?:[a-z]+\s)?finding\(s\)/i;
+
+/**
+ * The advisory findings by check and where they are, most first, so the auditor can say where the
+ * ones it did not check are, not only how many there are. `place` is the directory a scanner line
+ * names, else a file the finding names, else null. `count` is how many findings the line reports
+ * ("12 finding(s)"), else its locations in that file, else 1. `findings` are indexes into the list
+ * the groups were made from.
+ * @param {{check: string, severity: string, message: string, locations: {file: string}[]}[]} findings
+ * @returns {{check: string, place: string|null, count: number, findings: number[]}[]}
+ */
+export function advisoryGroups(findings) {
+  const groups = new Map();
+  const add = (check, place, n, i) => {
+    const key = JSON.stringify([check, place]);
+    const g = groups.get(key) || groups.set(key, { check, place, count: 0, findings: [] }).get(key);
+    g.count += n;
+    if (!g.findings.includes(i)) g.findings.push(i);
+  };
+  findings.forEach((f, i) => {
+    if (f.severity !== "advisory") return;
+    const head = String(f.message || "").split("\n")[0];
+    const placed = PLACED.exec(head);
+    const said = HOW_MANY.exec(head);
+    const n = said ? Number(said[1]) : null;
+    if (placed) return add(placed[1].trim(), placed[2].trim(), n ?? 1, i);
+    const perFile = new Map();
+    for (const l of f.locations || []) perFile.set(l.file, (perFile.get(l.file) || 0) + 1);
+    if (!perFile.size) return add(f.check, null, n ?? 1, i);
+    for (const [file, k] of perFile) add(f.check, file, n !== null && perFile.size === 1 ? n : k, i);
+  });
+  return [...groups.values()]
+    .filter((g) => g.count > 0)
+    .sort((a, b) => b.count - a.count || a.check.localeCompare(b.check) || String(a.place ?? "").localeCompare(String(b.place ?? "")));
 }
 
 /**

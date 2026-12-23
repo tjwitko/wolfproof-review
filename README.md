@@ -266,7 +266,8 @@ A review covers one change. To check everything that is already there:
   code, groups repeats of one check, and reads the code itself against the rulebook for what the
   scanners missed, starting with the entry points.
 - **It writes one report in the chat,** in place of line comments: blocking, advisory, not from a
-  scanner, probably not a problem, and what it read and did not read. It takes no base branch, and
+  scanner, probably not a problem, and what it read and did not read, with the advisory findings it
+  did not check listed by check and directory or file. It takes no base branch, and
   reviews the working tree, uncommitted changes included.
 - **At most 30 findings of its own reading;** `--max-findings N` changes that. Confirmed scanner
   findings are all reported.
