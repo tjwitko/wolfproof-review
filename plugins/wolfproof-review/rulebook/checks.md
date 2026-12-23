@@ -15,7 +15,15 @@ A check that could not run — a scanner missing, a control unreachable — make
 never a pass. So does a code file the checks for its language did not read: one over 512 KB, which
 only injection opens (it reads up to 1 MB, and is the one check that reads C and C++), or one that
 cannot be opened. The run names the file and exits 3; split it, or move a generated bundle under
-`dist/` or `build/`. So does a directory that cannot be listed, for lack of permission say: no
+`dist/` or `build/`. A JavaScript, TypeScript or Python file over 512 KB only for strings of base64
+or hex is read instead: its longest such literals' text is replaced on the same lines until it fits,
+every check reads the code around them, and the run names the file above the verdict as read
+without its string contents. Only a literal of at least 4 KB is replaced, so a route's path or a
+variable's name never is. Any other string may be code, CSV and prose included, and is never
+replaced. In factory mode only a literal that decodes to an image, a font, a PDF, audio or video is
+replaced, told by the bytes it starts with (not WebAssembly, and not gzip, zip or zlib): a file over
+512 KB for base64 or hex of anything else, a CSV say, is skipped there and the run exits 3, as before,
+with the reason in the entry. So does a directory that cannot be listed, for lack of permission say: no
 check reads what is in it, and the run names it and exits 3. The secret scan reads every file, so a
 file of any kind it is not permitted to open is exit 3 as well, whether or not git ignores it. In a git repository, a directory git ignores (the
 directory itself, not only what is in it) and
@@ -148,7 +156,29 @@ and the end of its call, never from the line after it. In Express's chained form
 `router.route(path).get(...).post(...)`, each method's call is read to its own closing parenthesis,
 whatever its arguments hold, and each method is judged by what its own call names; `.head` and
 `.options` are methods there as `.get` is. A call that never closes is judged from its first lines
-and ends the chain. A comment or a regular expression in a
+and ends the chain. A route call, a `.use` and Hono's `.route(path, sub)` return their app or
+router in Express, Koa and Hono, so what is chained after one is registered on the same object:
+`app.get('/a', list).delete('/u/:id', remove)` is two routes on `app`, and
+`app.get('/a', list).use(requireAuth).delete('/b', remove)` covers `/b` and not `/a`. So is what is
+chained after a router being made, `new Hono()`, `new Router()`, `express.Router()`, `Router()` or
+`require('express')()`:
+Hono's builder form, `export const api = new Hono().use('*', bearerAuth(...)).get('/a', h)`, registers
+both on `api`, and a router made with no name is its own object. A route chained after a request,
+`api(getState).get('/x', {...})`, or after a call that is not a route, is not one: a route method
+handed one argument, `cache.get(key).delete('/k', done)`, begins no chain and ends one. A route
+method whose first argument is followed by another begins and continues a chain when that argument
+is a string or template beginning with `/`, and, on a router the file makes (`express()`,
+`require('express')()`, `express.Router()`, `new Hono()`, `new Router()`, `Router()`, named or not),
+when it is a path of another form: a name, a regular expression, an array. A route call on another
+object, `client.get('/health', cb)`, does not make it a router. The route it makes is read itself only with a string path. So
+`app.get(PATHS.list, list).delete('/u/:id', remove)` reads the DELETE route where the file makes
+`app`, and `config.get('a.b', 1).put('/p', cb)` reads none. Koa's router names
+DELETE `del` too: `router.del('/u/:id', h)` is a DELETE route in a file that imports Koa, and in a
+file that imports no framework in a project where one imports Koa, as the route files a Koa project
+hands its router to do. There a `.del` is a route only when it hands a Koa handler written in place
+(a function whose first parameter is `ctx` or `context`), or when its object makes another route
+or a `.use` in the file, so a helper's `store.del('/sessions/x', cb)` is none. `.del` is no route
+elsewhere. A comment or a regular expression in a
 route's or a `.use`'s arguments is stepped over, so a quote in one opens nothing. In JavaScript and
 TypeScript a comment is not code wherever it starts on its line: `setupRoutes(); // app.use(requireAuth)`
 registers nothing, and nor does a `.use` in a block comment opened after code, while a `//` in a
@@ -250,9 +280,14 @@ ending with `jwt` counts only where the chain's last name checks, is middleware 
 `middleware.StripJWT()`, `jwtutil.LogClaims()` or `appjwt.Logger()`. An API key counts as a token
 does, with a word that checks it: `requireAPIKey(h)`, `ValidateAPIKey()`; not `APIKeyMiddleware()`
 or a bare `apiKey`. A name also counts where its last two words, an `In` aside, are `require` or
-`ensure` and who it requires (`user`, `login`, `logged`, `signed`, `principal` or `bearer`), or who
-and then `Required`: `requireUser(h)`, `ensureLoggedIn(h)`, `RequireSignedIn()`,
-`RequirePrincipal()`, `LoginRequired()`, `SignedInRequired()`. Not `RequiredUser()` or
+`ensure` and who it requires (`user`, `login`, `logged`, `signed`, `principal` or `bearer`, or
+`Sign` and `In` read as one word), or who and then `Required`: `requireUser(h)`, `ensureLoggedIn(h)`,
+`RequireSignedIn()`, `requireSignIn()`, `RequirePrincipal()`, `LoginRequired()`,
+`SignedInRequired()`, `SignInRequired()`. `req` counts as `require` only in a name of two words, `req`
+and then a token or a sign-in (`token`, `signin`, `signed`, `login` or `logged`), as gitea writes
+its own: `reqToken()`, `reqSignIn`, `reqLogin()`. Since `req` as often names the request, not
+`reqUser()`, `reqTokenLogger()`, `reqExploreSignIn()` or `optSignIn`, nor gitea's checks of what a
+signed-in caller may do, `reqRepoWriter()`, `reqAdmin()`, `reqOrgOwnership()`. Not `RequiredUser()` or
 `loadRequiredUser(h)`, where `Required` describes who, not `RequireUserAgent()`, nor
 `MustLoadUser()` or `MustLogin()`, Go's `Must` being a panic rather than a check. A name holding
 `no`, `not`, `skip`, `allow`, `optional`, `without`, `bypass`, `disable` or `except` gets neither
@@ -263,7 +298,11 @@ loads or names the caller, `currentUser(h)`, `identity.Middleware()`, `WithPrinc
 what, `Guard(h)` or `csrf.Protect(key)`, nor `BearerMiddleware()` or a bare `accessToken`.
 Only the middleware's own name is read, not what is in its brackets, which configures it:
 `Logger(authLogger)` and `cors.New(cors.Config{...})` do not count, whatever they are handed, and
-nor does `Wrap(authMiddleware)`. A `Use` in a comment or a string is not read.
+nor does `Wrap(authMiddleware)`. A `Use` in a comment or a string is not read. A `func` literal
+handed to a `Use` or a gin `Group` is not read for a check, even one that refuses, so it covers
+nothing: a credential read and a refusal side by side in it would not show that the refusal stops
+what lacks the credential, and a `Use` covers every route after it. Name the middleware as a
+function instead (`r.Use(requireAuth)`).
 
 Gin copies a router's middleware into a route when the route is registered, and into a group when
 the group is made. So a gin `r.Use(AuthRequired())` counts for the routes registered on `r` after it,
@@ -397,12 +436,100 @@ through a helper call (`if authed(): ...`).
 
 In Ruby, a Sinatra route counts as protected by a `before` filter whose block refuses the caller or
 checks a credential. A filter without a path protects every route; one with a path protects the
-routes its pattern matches (`before '/admin/*'`, `before '/accounts/:id'`). Not read: Rails routing.
-`config/routes.rb`, and the files it draws from `config/routes/`, are reported as not checked, because
-whether a Rails route requires sign-in is decided in its controller (`before_action`,
-`skip_before_action`, `only:`, `except:` and the class chain). Also not read: a filter written with a
-regular expression or a condition, which protects nothing here, and the class a filter belongs to in
-a modular app — a filter counts for every route in the project.
+routes its pattern matches (`before '/admin/*'`, `before '/accounts/:id'`). Not read: a filter
+written with a regular expression or a condition, which protects nothing here, and the class a filter
+belongs to in a modular app — a filter counts for every route in the project.
+
+A Rails route is read from `config/routes.rb` and the files it draws from `config/routes/`:
+`resources` and `resource` with `only:`/`except:`, nested resources, `member`, `collection`, the
+verbs with `to:` or `=>`, `match ... via:`, `root`, `namespace`, `scope` (`module:`, `path:`,
+`controller:`), `controller`, `concern`/`concerns:`, `with_options` and `draw`. Routes added with `Rails.application.routes.append` or `prepend`, in an initializer say, are read too.
+Each route is followed to the controller file Rails would load, in the app its routes file belongs
+to (`app/controllers/admin/users_controller.rb` for `admin/users#index`); a controller of the same
+name elsewhere, in an engine or under `lib/`, is not it, and a route with none in its own app is not
+checked. Its action is a public method,
+one made by `alias` or `alias_method`, or a view template found under the controller path of any class
+in its chain (`admin/pages`, `admin/base`, `application`), which Rails renders without running a method
+that is not public. An action with none of these is a 404, so not a route, unless the controller
+includes a module from outside the project, which may define it: then the route is not checked. The route counts as protected by a `before_action` that refuses a caller who is not
+signed in, replayed as Rails runs them: through the class chain and included concerns (an
+`included do` block, a `class_methods` macro such as Rails 8's `allow_unauthenticated_access`),
+`only:` and `except:`, a callback added again replacing the earlier one, and `skip_before_action`
+taking it away for the actions it names. An `around_action` counts only when the action cannot run past
+its refusal: it runs where the callback yields (`yield`, `block.call`), so a refusal must return or
+raise before a later yield, or sit in the other branch of the `if` the yield is in; otherwise the
+route is not checked. Every Ruby file is read for what it does to a controller, a file that also
+declares routes (`Rails.application.routes.append`) included. A library guard counts by its name: Devise's
+`authenticate_<scope>!` for a scope `devise_for` declares, Doorkeeper's `doorkeeper_authorize!`,
+Clearance's `require_login`, `http_basic_authenticate_with`, and
+`authenticate_or_request_with_http_basic` or `_token`. A callback the project defines earns nothing
+by its name (`authenticate`, `require_login`, `verify_api_token!`): it counts when it redirects,
+renders 401 or 403, or `head`s one, and that refusal is guarded by a check that is, by its structure,
+a sign-in or credential check, read as a handler's guard is read. That is the caller (`current_user`,
+a session key that names the user), a signature or secret verified, a raising call named for
+verifying a credential (`verify_signature!`, `secure_compare!`, not a bare `verify!`), or a record
+found from the `Authorization` header or a cookie read through `cookies.signed`,
+`cookies.encrypted` or `cookies.signed_or_encrypted`, on `cookies` or `request.cookie_jar` (a cookie
+is sealed by how it is read, never by its name). The header or cookie counts only when its value is
+handed to something that can check it, an argument to a call or a key looked up, directly or through
+a name given its value (`key = request.headers["Authorization"]; ApiKey.find_by_digest(digest(key))`);
+testing that it is there (`unless request.authorization`, `.present?`, `.blank?`, `.nil?`,
+`.empty?`) checks nothing. A session key is the server's own, and its presence is the sign-in check.
+`refuse unless check`,
+`check || refuse`, and `return if check` before the refusal are all read as that guard; a condition
+about the request (`unless request.get?`) is not one. The check is read through the values assigned
+before it, what the controller's methods and its callbacks written as lambdas or blocks assign to an
+instance variable it reads (an earlier callback may fill `@current_user`, as may `self.current_user =`
+for an attribute), and the project methods it calls, four steps and sixteen methods deep; a check with
+more left to read at that depth is not proven, and nor is one that reads a variable the chain sets or
+reads with `instance_variable_set` or `instance_variable_get`, or any variable when one of those is
+given a name that is not written out, or when a callback is an object (`before_action UserLoader`,
+`before_action Loader.new`) rather than a method named by a symbol or a block, or a callback hands the
+controller itself to other code (`UserLoader.call(self)`, `Loader.new(self)`, `yield self`), since
+that code is not read here. It earns nothing when any of that reads request input
+other than a credential. Every read through `request`, `params` or `cookies`, with `self.` ahead or not, is request input, by any
+method or key (`request.raw_post`, `request.body`, `request.remote_ip`, `request.env[...]`, a header),
+except the credentials: `request.authorization`, the `Authorization` header, a sealed cookie as
+above, and the session. `session[:user_id] || params[:user_id]`
+lets the caller choose, and so does a remember-me lookup on a plain cookie,
+`User.find_by(auth_token: cookies[:auth_token])`, whatever the column is called. A method whose own
+`rescue` clause neither refuses nor raises again refuses nobody.
+
+A callback that refuses access (a redirect, 401 or 403, HTTP authentication, or a raise of anything
+but a not-found or bad-request error) under a condition this check cannot prove is about the caller
+is not checked, not open, and its line names what the condition rests on when that is request input.
+Open is kept for a callback that refuses no unknown caller: one with no refusal in it, one whose
+refusal says there is no such thing (a 404 for a record not found, a 410), one that refuses only a
+caller it has identified (`redirect_to root_path if signed_in?`), and one added only for a signed-in
+caller (`before_action :require_functional!, if: :user_signed_in?`). An action that refuses only under a
+condition (`head :forbidden if ...`) still serves when the condition is false, so it is a route. A route inside a Devise `authenticate :user do` block in the routes is protected.
+A routing constraint written as a hash or a regular expression is read through; a constraint that may
+decide who reaches a route is not. A redirect route runs no controller and is left out.
+
+Reported as not checked, each route by name with the reason: a controller whose class chain leaves
+the project, a controller whose constant other code uses outside its own body, in any file (a call
+on it such as `PostsController.alias_method`, `X = PostsController`, or passing it as a value, as in
+`[PostsController].each`, or a lookup by a name written out, `Object.const_get(:PostsController)` or
+`"PostsController".constantize`), together with its subclasses, unless the use is one of the class
+methods that only read it (`renderer`, `helpers`, `controller_path`, `action_methods`, `render`); every
+controller, when code changes a class it looks up by a name not written out
+(`name.constantize.class_eval`, or a variable given the lookup and later reopened, sent a method or
+skipped from); every
+controller, when code anywhere mentions `_process_action_callbacks` or `__callbacks`, or
+`set_callback` or `reset_callbacks` other than for a chain named by a literal symbol other than
+`:process_action` (`set_callback :handle, ...` in a class of the project's own); a callback that
+refuses under a condition not proven about the caller, as above; a guard that runs or is skipped under `if:` or `unless:` (Devise's
+`unless: :devise_controller?` is read as no condition, since it holds in every project controller),
+an `only:` the check cannot read (a list in a constant, or options passed in a splat such as
+`**GUARD`), a file with a string or other literal that does not close (what follows it was not read),
+an authentication-named callback that is not defined in the
+project, an action that begins with Pundit's `authorize` (its policy may or may not let an anonymous
+caller through), a guard a skip this check does not read may take away (a skip in a loop, through
+`send` or with a splat of names, in a class macro that skips that way, or the class changed from
+outside its body, in an initializer's `to_prepare` or an `on_load` block; a skip outside every class
+body, or on a receiver that is not a class's name as written, may reach every controller), a mounted engine or Rack application, `devise_for` and `use_doorkeeper`, a route
+built at run time or in a loop, and a call in the routes file that may declare routes
+(`mount_avo`).
 
 In Java, a Spring route's path joins its class's `@RequestMapping` to its own (a mapping with no
 path is the class's path, and a nested class takes no prefix from the one around it), and its method
@@ -513,13 +640,16 @@ place and one named by a constant, and a header read as a property counts when t
 the whole name (`req.headers.authorization`, `req.headers.apiKey`, not
 `req.headers.authorizationHint`). A Go handler's `r.Header.Get(...)`, or gin's `c.GetHeader(...)`,
 is read by the same rule, with `signature` as a credential word too, and the handler must refuse:
-`http.StatusUnauthorized` or `http.StatusForbidden`, `WriteHeader(401)`, gin's
-`c.AbortWithStatus(401)`, `AbortWithStatusJSON` or `AbortWithError`, or a 401 or 403 written with
-`c.JSON`, `c.String` or `c.Status` and `c.Abort()` in the same block, not one in a branch and the
-other in another. A refusal is read as code: one named only in a string or a comment
-(`log.Print("http.StatusUnauthorized")`) refuses nothing, and a header read or a signature check
-only in a comment reads nothing. A `func` literal passed as a gin handler or middleware is read
-this way too. A FastAPI `Header()` parameter is read by the same rule, and its
+`http.StatusUnauthorized` or `http.StatusForbidden`, `WriteHeader(401)`, `http.Error(w, msg, 401)`
+with the status written as a number, gin's `c.AbortWithStatus(401)`, `AbortWithStatusJSON` or
+`AbortWithError`, or a 401 or 403 written with `c.JSON`, `c.String` or `c.Status` and `c.Abort()` in
+the same block, not one in a branch and the other in another. Between them may stand values whose
+braces nest up to three deep (`c.JSON(401, gin.H{"error": gin.H{"code": 1}})`); deeper, the two are
+not paired. `http.Error`'s arguments before the status are read through calls nested up to two deep
+(`fmt.Sprintf("no %s", http.StatusText(code))`). A refusal is read as code: one named only in a
+string or a comment (`log.Print("http.StatusUnauthorized")`) refuses nothing, and a header read or a
+signature check only in a comment reads nothing. A `func` literal passed as a gin handler or
+middleware is read this way too. A FastAPI `Header()` parameter is read by the same rule, and its
 words are `authorization`, `api_key`, `token`, `secret` and `credential`.
 
 Each route credited this way is listed in an advisory for a person to confirm, since crediting a
@@ -571,14 +701,27 @@ follow (a module output, a variable, a `jsonencode` of a local, a policy documen
 directory) or read (a `:sub` under another operator; a statement, effect or condition not written out; a document
 pulled in, a statement of which shares a `sid` with another's, since one of them replaces the other),
 named by role as not read, which blocks in factory mode; a managed-policy name this check does not recognise and cannot show is
-a near miss for a real one; a YAML file none of the three read — a Helm or Go template, or one that
-does not parse — named by file. A file is a template when an unquoted `{{ … }}` stands where YAML
+a near miss for a real one; a YAML file none of the three read — a Helm or Go template, an ERB
+template, or one that does not parse — named by file, as one that may hold what the check reads
+(its text names a manifest, `kind:` and `apiVersion:`, or for the IAM check the IRSA role
+annotation; or one of its template tags could write one: an output tag where a key goes, alone on
+its line, over several lines, a tag that does not close or an ERB tag holding `%%>`, a value
+whose tag is not one of the shapes known to print one line, which `docs/troubleshooting.md` lists
+(an ENV read, a variable path, a local
+assigned from one, a literal, a comparison, a filter or method that keeps a scalar), or an ERB control
+tag that is not a condition, an `end` or an assignment, or an assignment of anything else; or, read
+as YAML with its tags taken
+out, it has a `kind` or `apiVersion` key, or the role annotation, or does not parse), which blocks in factory mode, or as
+one skipped for a valid reason, which holds nothing the check reads and could write nothing, and
+never blocks. A file is a template when an unquoted `{{ … }}` stands where YAML
 expects a key, a value or a list item, which is decided from the parsed document: `{{` in a comment,
 in a quoted or plain string, or in a block of text (a Prometheus rule, an Argo parameter, `${{ }}`
-in a workflow) is text, and the file is read. A variable the code requires and no manifest sets is
+in a workflow) is text, and the file is read. A file is an ERB template when it does not parse as
+YAML and does with its `<% %>` tags taken out; one whose tags parse as they stand is read, the tags as
+text. A variable the code requires and no manifest sets is
 missing, and blocks, unless a file that was not read could have set it; a file that parsed and holds
-no workload never makes it unknown. Render templates with `helm template` and run the gate over the
-output. A document cut short in a way that still parses is read as it stands.
+no workload never makes it unknown. Render templates with `helm template`, or `erb` for an ERB
+template, and run the gate over the output. A document cut short in a way that still parses is read as it stands.
 
 **Covers:** Kubernetes YAML and Terraform on AWS, against the application source beside them.
 
@@ -1287,7 +1430,16 @@ Listed so that a clean verdict is read for what it is.
   value or a list item is not a manifest yet, so the three checks that read manifests skip it and
   say so. Render it (`helm template`) and run the gate over the output; the workload-identity
   control reads templates as it always did. A template whose every expression is quoted parses as a
-  manifest holding those strings, and is read as one.
+  manifest holding those strings, and is read as one. A value inside a quoted string that runs on
+  past the value's line, is a key or is in a flow collection, or a value outside quotes in a flow
+  collection, a key or where a key could start, can make the file skipped and named instead, since a
+  value that prints the quote, a comma or a colon ends the string or the entry, or makes the text
+  before it a key, and what follows it becomes keys. One that prints only a number prints none of
+  these.
+  An ERB file that is not YAML until it is rendered, as a Rails `config/database.yml` with `<% if %>`
+  lines is not, is skipped the same way and named as an ERB template; render it with `erb`. A
+  skipped file whose text holds no manifest, and none of whose tags could write one, is named as
+  skipped for a valid reason and blocks nothing, in factory mode too.
 - **Files the secret scan does not read.** Third-party trees, images, fonts, Office files, PDFs,
   `.exe`, gems, rule files, archives, and anything else it takes for a binary file. In
   [factory mode](factory-mode.md#where-the-checks-do-not-look) a change that writes one of these files
