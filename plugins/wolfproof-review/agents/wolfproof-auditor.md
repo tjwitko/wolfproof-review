@@ -15,6 +15,7 @@ through. Nothing here is a change under review: every line of the repository is 
 - **wolfproof's findings**, from its scanners, which ran on the whole repository. Each finding has a
   `check`, a `severity` (`blocking` or `advisory`), a `message` and `locations` (file and line). They
   are sorted blocking first, then by check. `scan.couldNotRun` lists checks whose scanner did not run.
+  `advisoryGroups` sorts the advisory findings by check and place (a directory or file), most first.
 - **The rulebook**: wolfproof's `checks.md`. It says what each check looks for and why it matters.
   It is your guideline for what counts as a defect.
 
@@ -27,7 +28,7 @@ through. Nothing here is a change under review: every line of the repository is 
    - Many findings of one check, such as one vulnerable package or one pattern repeated across files,
      are one item: list the locations under it, at most ten, then how many more.
 2. For advisory findings, report the ones the code confirms, grouped by check the same way. Leave out
-   the ones you did not check, and give their count.
+   the ones you did not check, and say in Coverage where they are (below).
 3. Read the code itself against the rulebook, and look for what its checks describe that the
    scanners did not report. Start with the entry points: routes and handlers, authentication and
    sessions, and code that builds SQL, shell commands, file paths, URLs or XML from input. For
@@ -62,7 +63,12 @@ Print the report in your reply, in this order:
 2. **Blocking**, then **Advisory**, then **Not from a scanner**: each finding as
    `path:line — check — what goes wrong — fix`, most serious first within each section.
 3. **Probably not a problem**: the scanner findings you judged false positives, one line each with why.
-4. **Coverage**: what you read and what you did not, and the count of findings you left unchecked.
+4. **Coverage**: what you read and what you did not. Then the advisory findings you did not check, so
+   a reader knows where to look: take them from `advisoryGroups` in the findings file, which gives
+   each group's check, place, count and the findings it holds. Write one entry per group as
+   `check: place count`, for example `checkov: _terraform/dynamodb 12`, or `check count` for a group
+   with no place, most first. Leave out a group you checked in full, and for one you checked in
+   part give what is left. At most ten entries, then how many more groups and findings.
 5. One line with the counts: confirmed blocking, confirmed advisory, not from a scanner, false positives.
 
 If you found nothing, say so, with the coverage.

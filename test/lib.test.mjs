@@ -21,6 +21,7 @@ import {
   buildPrompt,
   stripFrontMatter,
   auditFindings,
+  advisoryGroups,
   buildAuditPrompt,
 } from "../plugins/wolfproof-review/scripts/lib.mjs";
 
@@ -220,7 +221,36 @@ test("an audit keeps every finding, the ones a change would call elsewhere too, 
   assert.ok(a.findings.some((f) => f.locations.some((l) => l.file === "lib/run.js" && l.line === 4)));
   assert.equal(a.meta.mode, "audit");
   assert.ok(a.scan.ran);
-  assert.deepEqual(auditFindings({ result: null, files }), { meta: {}, scan: { ran: false }, files: files.length, counts: { blocking: 0, advisory: 0, ignored: 0 }, findings: [] });
+  assert.deepEqual(auditFindings({ result: null, files }), { meta: {}, scan: { ran: false }, files: files.length, counts: { blocking: 0, advisory: 0, ignored: 0 }, findings: [], advisoryGroups: [] });
+});
+
+test("an audit groups its advisory findings by check and place, most first", () => {
+  const f = (severity, message, locations = []) => ({ check: checkOf(message), severity, message, locations });
+  const findings = [
+    f("blocking", "sast: SQL injection — app.py:2", [{ file: "app.py", line: 2 }]),
+    f("advisory", "checkov (_terraform/x): 2 finding(s) in your own configuration — advisory, not blocking.\n    CKV_AWS_18 aws_s3_bucket.b — logging"),
+    f("advisory", "checkov (_terraform/dynamodb): 12 finding(s) in your own configuration — advisory, not blocking."),
+    // A directory name past the 40 characters checkOf reads is still a place.
+    f("advisory", "checkov (envs/production/eu-west-1/networking/vpc): 1 finding(s) in your own configuration."),
+    f("advisory", "workload identity: 1 heuristic finding(s) — k8s/deployment.yaml: no identity", [{ file: "k8s/deployment.yaml" }]),
+    f("advisory", "code quality: test files found and read — a.test.js, b.test.js", [{ file: "a.test.js" }, { file: "b.test.js" }]),
+    f("advisory", "deps: 3 finding(s) in lock files"),
+    f("advisory", "checkov (_terraform/x): 0 finding(s) in your own configuration."),
+  ];
+  assert.equal(findings[3].check, "other");
+  assert.deepEqual(advisoryGroups(findings), [
+    { check: "checkov", place: "_terraform/dynamodb", count: 12, findings: [2] },
+    { check: "deps", place: null, count: 3, findings: [6] },
+    { check: "checkov", place: "_terraform/x", count: 2, findings: [1, 7] },
+    { check: "checkov", place: "envs/production/eu-west-1/networking/vpc", count: 1, findings: [3] },
+    { check: "code quality", place: "a.test.js", count: 1, findings: [5] },
+    { check: "code quality", place: "b.test.js", count: 1, findings: [5] },
+    { check: "workload identity", place: "k8s/deployment.yaml", count: 1, findings: [4] },
+  ]);
+  // In the audit's findings file, the indexes are into its own list.
+  const a = auditFindings({ result, files });
+  for (const g of a.advisoryGroups) for (const i of g.findings) assert.equal(a.findings[i].severity, "advisory");
+  assert.equal(a.advisoryGroups.reduce((n, g) => n + g.findings.length, 0) >= a.counts.advisory, true);
 });
 
 test("the audit prompt is the auditor's instructions with this run after them", () => {

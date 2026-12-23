@@ -356,6 +356,7 @@ test("--all audits the whole repository: every finding, the auditor's instructio
         ["advisory", "deps", []],
       ]
     );
+    assert.deepEqual(findings.advisoryGroups, [{ check: "deps", place: null, count: 1, findings: [2] }]);
     assert.deepEqual(findings.scan.couldNotRun, ["semgrep"]);
     assert.deepEqual(findings.meta, { head, scanNote: "", mode: "audit" });
     assert.deepEqual(readFileSync(path.join(dir, "files.txt"), "utf8"), "app.py\nlib/old.py\n");
