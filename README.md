@@ -239,6 +239,23 @@ comments in the chat instead of posting them.
   - **the copy `--setup` installed.**
 - **Without wolfproof,** it reviews against the rulebook alone and says so. Add `--no-scan` to skip the
   scan deliberately.
+- **In a repository you did not write, wolfproof does not run.** wolfproof runs a repository's code:
+  its tests, CodeQL's build of it when CodeQL is on, the Terraform providers and `data "external"`
+  programs its configuration names, and the project's own `node_modules/wolfproof` if it has one. On
+  your machine that code can reach your files, your keychain and your tokens. So a local review runs
+  wolfproof only in a repository where a commit in the branch's history is by you: its author is the
+  `user.email` in your own git config (global or system, never the repository's), compared whole and
+  in any case. Otherwise, or when that cannot be told, it reviews against the rulebook alone, and
+  says why and which checks would have run the repository's code. Review a repository you did not
+  write in CI, [added to the repository](#add-it-to-a-repository), where it runs on GitHub's runner.
+  If the repository is yours, or you accept running its code here, add `--trust`:
+
+  ```text
+  /wolfproof-review --trust
+  ```
+
+  This catches the ordinary case, a repository someone else wrote that you cloned. It is not a
+  defence against a repository built to pass it: a commit's author is whatever its committer wrote.
 - **How long the scan may run.** wolfproof runs the project's tests and builds, so on a large
   repository the scan takes a while. A review stops it after 45 minutes, the time the scan job in CI
   is given, with the tests, builds and scanners it started, and then reviews against the rulebook

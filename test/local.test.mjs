@@ -48,6 +48,8 @@ function setup() {
   const tools = path.join(dir, "tools");
   const home = path.join(dir, "home");
   for (const d of [work, tmp, home, path.join(tools, "wolfproof", "bin")]) mkdirSync(d, { recursive: true });
+  // The person running the review wrote this repository: their git identity is its commits' author.
+  writeFileSync(path.join(home, ".gitconfig"), "[user]\n\temail = t@example.com\n");
   const git = (...a) => {
     const r = spawnSync("git", ["-c", "user.email=t@example.com", "-c", "user.name=t", "-c", "commit.gpgsign=false", ...a], { cwd: work, encoding: "utf8" });
     assert.equal(r.status, 0, r.stderr);
@@ -98,12 +100,14 @@ setInterval(() => {}, 1000);
   );
   const run = (bin, cwd = work, extra = {}) => {
     // A home of its own: a copy /wolfproof-review --setup installed on this machine is not one of the cases.
-    const env = { ...process.env, TMPDIR: tmp, HOME: home, ...extra };
+    const env = { ...process.env, TMPDIR: tmp, HOME: home, GIT_CONFIG_NOSYSTEM: "1", ...extra };
     delete env.WOLFPROOF_BIN;
     delete env.WOLFPROOF_REVIEW_SCAN_TIMEOUT;
+    delete env.GIT_CONFIG_GLOBAL;
+    delete env.XDG_CONFIG_HOME;
     Object.assign(env, extra);
     if (bin !== undefined) env.WOLFPROOF_BIN = bin;
-    return spawnSync(process.execPath, [REVIEW, "local", "main"], { cwd, encoding: "utf8", env });
+    return spawnSync(process.execPath, [REVIEW, "local", ...(extra.ARGS ?? ["main"])], { cwd, encoding: "utf8", env });
   };
   const review = (bin, cwd = work, extra = {}) => {
     const r = run(bin, cwd, extra);
@@ -111,7 +115,7 @@ setInterval(() => {}, 1000);
     const dirOf = /^instructions: (.*)$/m.exec(r.stdout)[1].replace(/\/prompt\.md$/, "");
     return { out: r.stdout, sorted: JSON.parse(readFileSync(path.join(dirOf, "sorted.json"), "utf8")) };
   };
-  return { dir, home, tools, gate, broken, slow, spawner, sub, run, review, done: () => rmSync(dir, { recursive: true, force: true }) };
+  return { dir, work, home, tools, gate, broken, slow, spawner, sub, git, run, review, done: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
 test("a local review runs the wolfproof WOLFPROOF_BIN names, and says when it could not", () => {
@@ -303,6 +307,7 @@ function auditRepo() {
   const tmp = path.join(dir, "tmp");
   const home = path.join(dir, "home");
   for (const d of [path.join(work, "lib"), tmp, home]) mkdirSync(d, { recursive: true });
+  writeFileSync(path.join(home, ".gitconfig"), "[user]\n\temail = t@example.com\n");
   const git = (...a) => {
     const r = spawnSync("git", ["-c", "user.email=t@example.com", "-c", "user.name=t", "-c", "commit.gpgsign=false", ...a], { cwd: work, encoding: "utf8" });
     assert.equal(r.status, 0, r.stderr);
@@ -323,13 +328,15 @@ console.log(JSON.stringify({ project: process.cwd(), exitCode: 1, blocking: 2, c
 `
   );
   const run = (args, bin = gate) => {
-    const env = { ...process.env, TMPDIR: tmp, HOME: home };
+    const env = { ...process.env, TMPDIR: tmp, HOME: home, GIT_CONFIG_NOSYSTEM: "1" };
     delete env.WOLFPROOF_BIN;
+    delete env.GIT_CONFIG_GLOBAL;
+    delete env.XDG_CONFIG_HOME;
     if (bin) env.WOLFPROOF_BIN = bin;
     return spawnSync(process.execPath, [REVIEW, "local", ...args], { cwd: work, encoding: "utf8", env });
   };
   const dirOf = (out) => /^instructions: (.*)$/m.exec(out)[1].replace(/\/prompt\.md$/, "");
-  return { work, tmp, git, run, dirOf, done: () => rmSync(dir, { recursive: true, force: true }) };
+  return { work, tmp, home, git, run, dirOf, done: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
 test("--all audits the whole repository: every finding, the auditor's instructions, no base needed", () => {
@@ -543,4 +550,117 @@ test("guardPackages reads the guard packages and their commits from wolfproof's 
     },
   });
   assert.deepEqual(guardPackages(lock), [{ name: "@tjwitko/dep-audit-mcp", version: "1.2.0", commit: "c4d908c8140903a69befedef2e76554d6d35a948" }]);
+});
+
+// ---- a repository you did not write ----------------------------------------------------------------
+
+// A stand-in for wolfproof that leaves a mark when it runs, so a test can tell it never started.
+function marking(s) {
+  const mark = path.join(s.dir, "ran");
+  const bin = path.join(s.tools, "marking.mjs");
+  writeFileSync(bin, `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(mark)}, "ran");\nawait import(${JSON.stringify(s.gate)});\n`);
+  return { bin, ran: () => existsSync(mark), reset: () => rmSync(mark, { force: true }) };
+}
+const HELD = /^wolfproof did not run: (.*)\. wolfproof runs a repository's code: its tests, CodeQL's build of it when CodeQL is on, the Terraform providers and data "external" programs its configuration names, and its own node_modules\/wolfproof if it has one\. .* Review a repository you did not write in CI, with wolfproof-review's workflow, not here\. There are no scanner findings; the review uses the rulebook alone\. If the repository is yours, or you accept running its code here, run \/wolfproof-review again with --trust\.$/m;
+const gitconfig = (s, email) => writeFileSync(path.join(s.home, ".gitconfig"), email === null ? "" : `[user]\n\temail = ${email}\n`);
+
+test("in a repository with no commit by you, wolfproof does not run, and the review says why and what to do", () => {
+  const s = setup();
+  const m = marking(s);
+  try {
+    // Yours: it runs.
+    assert.ok(s.review(m.bin).sorted.scan.ran);
+    assert.ok(m.ran());
+
+    // Someone else's: every commit is by t@example.com, and you are someone else.
+    for (const [email, why] of [
+      ["you@example.com", "no commit in this branch's history is by you (the user.email in your git config)"],
+      // Your address is the whole address, not a part of someone else's.
+      ["@example.com", "no commit in this branch's history is by you (the user.email in your git config)"],
+      ["t@example.co", "no commit in this branch's history is by you (the user.email in your git config)"],
+      [null, "your git config names no user.email, so whether you wrote any of this repository could not be told"],
+    ]) {
+      m.reset();
+      gitconfig(s, email);
+      const { out, sorted } = s.review(m.bin);
+      assert.equal(HELD.exec(out)?.[1], why, out);
+      assert.ok(!m.ran(), `wolfproof ran for ${email}`);
+      assert.ok(!sorted.scan.ran);
+      assert.doesNotMatch(out, /^wolfproof: /m);
+    }
+
+    // --trust runs it anyway, before or after the base branch, which is not taken for its value.
+    for (const ARGS of [["HEAD~1", "--trust"], ["--trust", "HEAD~1"]]) {
+      m.reset();
+      const { out, sorted } = s.review(m.bin, undefined, { ARGS });
+      assert.ok(m.ran(), ARGS.join(" "));
+      assert.ok(sorted.scan.ran);
+      assert.doesNotMatch(out, HELD);
+      assert.match(out, /^base: HEAD~1 /m);
+    }
+  } finally {
+    s.done();
+  }
+});
+
+test("you are the address in your own git config, in any case, and never the repository's", () => {
+  const s = setup();
+  const m = marking(s);
+  try {
+    gitconfig(s, "T@Example.COM");
+    assert.ok(s.review(m.bin).sorted.scan.ran, "the same address in other case is you");
+
+    // A repository's own config can name anyone; it does not make you its author.
+    gitconfig(s, null);
+    s.git("config", "user.email", "t@example.com");
+    m.reset();
+    assert.equal(HELD.exec(s.review(m.bin).out)?.[1], "your git config names no user.email, so whether you wrote any of this repository could not be told");
+    assert.ok(!m.ran());
+
+    // One commit of yours in this branch's history is enough, even under someone else's.
+    gitconfig(s, "you@example.com");
+    spawnSync("git", ["-c", "user.email=you@example.com", "-c", "user.name=you", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "mine"], { cwd: s.work });
+    spawnSync("git", ["-c", "user.email=t@example.com", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "theirs"], { cwd: s.work });
+    m.reset();
+    assert.ok(s.review(m.bin).sorted.scan.ran);
+    assert.ok(m.ran());
+
+    // A commit of yours on another branch is not in this one's history.
+    spawnSync("git", ["switch", "-q", "main"], { cwd: s.work });
+    m.reset();
+    assert.match(s.review(m.bin, undefined, { ARGS: ["main"] }).out, HELD);
+    assert.ok(!m.ran());
+  } finally {
+    s.done();
+  }
+});
+
+test("with no wolfproof to run, a repository you did not write gets the usual note and no warning", () => {
+  const s = setup();
+  try {
+    gitconfig(s, "you@example.com");
+    const { out } = s.review(undefined);
+    assert.match(out, /WOLFPROOF_BIN is not set, and \/wolfproof-review --setup has not been run/);
+    assert.doesNotMatch(out, HELD);
+    assert.match(s.review(s.gate, undefined, { ARGS: ["main", "--no-scan"] }).out, /^Scan skipped \(--no-scan\)\.$/m);
+  } finally {
+    s.done();
+  }
+});
+
+test("--all holds wolfproof the same way in a repository with no commit by you", () => {
+  const a = auditRepo();
+  try {
+    writeFileSync(path.join(a.home, ".gitconfig"), "[user]\n\temail = you@example.com\n");
+    const held = a.run(["--all"]);
+    assert.equal(held.status, 0, held.stderr);
+    assert.match(held.stdout, HELD);
+    assert.doesNotMatch(held.stdout, /^findings: /m);
+    const trusted = a.run(["--all", "--trust"]);
+    assert.equal(trusted.status, 0, trusted.stderr);
+    assert.doesNotMatch(trusted.stdout, HELD);
+    assert.match(trusted.stdout, /^findings: 2 blocking, 1 advisory/m);
+  } finally {
+    a.done();
+  }
 });
