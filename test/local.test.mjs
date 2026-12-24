@@ -598,6 +598,15 @@ test("in a repository with no commit by you, wolfproof does not run, and the rev
       assert.doesNotMatch(out, HELD);
       assert.match(out, /^base: HEAD~1 /m);
     }
+
+    // --trust=<anything> is a usage error, whether the value names a branch or not, and runs nothing.
+    for (const ARGS of [["--trust=false"], ["--trust=main"], ["main", "--trust=true"]]) {
+      m.reset();
+      const r = s.run(m.bin, undefined, { ARGS });
+      assert.equal(r.status, 2, ARGS.join(" "));
+      assert.match(r.stderr, /^wolfproof-review: --trust takes no value$/m);
+      assert.ok(!m.ran(), ARGS.join(" "));
+    }
   } finally {
     s.done();
   }

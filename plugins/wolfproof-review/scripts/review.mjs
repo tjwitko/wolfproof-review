@@ -699,7 +699,12 @@ async function audit(o, cwd) {
 
 async function local(o) {
   if (o.setup !== undefined) return setup();
-  // --trust takes no value: a word after it is the base branch.
+  // --trust takes no value: a word after it is the base branch, and --trust=<anything> is refused,
+  // so that no value can be read as either trust or a base branch it was not meant as.
+  if (process.argv.slice(2).some((a) => a.startsWith("--trust="))) {
+    console.error("wolfproof-review: --trust takes no value");
+    process.exit(2);
+  }
   if (typeof o.trust === "string") o._.splice(1, 0, o.trust);
   const cwd = git(["rev-parse", "--show-toplevel"], process.cwd()).trim();
   if (o.all !== undefined) return audit(o, cwd);
