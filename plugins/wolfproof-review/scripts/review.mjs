@@ -16,8 +16,9 @@
 //                       [--provider P] [--base-url U] [--model M] [--minutes N] [--reports DIR])    (REVIEW_API_KEY)
 //   review.mjs skills-post --skills F --diff F --head SHA --out F     (the same variables as existing)
 //   review.mjs outcome  --plan STATUS [--run F] [--on-unfinished warn|fail]      (GITHUB_OUTPUT, when set)
-//   review.mjs local    [base] [--no-scan]           (wolfproof: node_modules/wolfproof, else WOLFPROOF_BIN,
-//                                                    else the copy setup installed)
+//   review.mjs local    [base] [--no-scan] [--trust] (wolfproof: node_modules/wolfproof, else WOLFPROOF_BIN,
+//                                                    else the copy setup installed; without --trust, only in a
+//                                                    repository with a commit by your git user.email)
 //   review.mjs setup                                 (or local --setup: install the pinned wolfproof once per machine)
 //
 // Exit 0, or 2 on a usage error. A GitHub call that fails is reported and, for `summary --post`,
@@ -31,7 +32,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { sortFindings, auditFindings, renderSummary, buildPrompt, buildAuditPrompt, offDiff, parseDiff, changedFromPatches, diffDisagreement, localDirName, STAMP, wolfproofCommand, reviewOutcome, finalStatus, setupRoot, scanTimeout, scanNote, ignoredBy } from "./lib.mjs";
+import { sortFindings, auditFindings, renderSummary, buildPrompt, buildAuditPrompt, offDiff, parseDiff, changedFromPatches, diffDisagreement, localDirName, STAMP, wolfproofCommand, reviewOutcome, finalStatus, setupRoot, scanTimeout, scanNote, ownRepository, heldNote, ignoredBy } from "./lib.mjs";
 import { SKILLSPECTOR, SKILLS_MEASURED, planUnits, changedPaths, stageUnit, readReport, headIn, inlineFindings, commentBody, fingerprint, renderSkills, validResult } from "./skills.mjs";
 import { installWolfproof, installedTags, missingTools } from "./setup.mjs";
 import { botReviewComments, postInlineComment, pullFiles, upsertSummary } from "./github.mjs";
@@ -633,6 +634,14 @@ async function scan(cwd, o, f) {
   if (gate?.warn) console.log(`note: ${gate.warn}`);
   if (!gate) return { result: null, note: "Scan skipped (--no-scan).", via: "" };
   if (gate.note) return { result: null, note: gate.note, via: "" };
+  // Before anything of the repository's runs: its tests, its build, its own node_modules/wolfproof.
+  if (o.trust === undefined) {
+    const mine = ownRepository((args) => {
+      const r = spawnSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+      return r.status === 0 ? r.stdout : null;
+    });
+    if (!mine.own) return { result: null, note: heldNote(mine.why), via: "" };
+  }
   const limit = scanTimeout(process.env);
   if (limit.error) {
     console.error(`wolfproof-review: ${limit.error}`);
@@ -690,6 +699,13 @@ async function audit(o, cwd) {
 
 async function local(o) {
   if (o.setup !== undefined) return setup();
+  // --trust takes no value: a word after it is the base branch, and --trust=<anything> is refused,
+  // so that no value can be read as either trust or a base branch it was not meant as.
+  if (process.argv.slice(2).some((a) => a.startsWith("--trust="))) {
+    console.error("wolfproof-review: --trust takes no value");
+    process.exit(2);
+  }
+  if (typeof o.trust === "string") o._.splice(1, 0, o.trust);
   const cwd = git(["rev-parse", "--show-toplevel"], process.cwd()).trim();
   if (o.all !== undefined) return audit(o, cwd);
   const base = o._[1] || defaultBase(cwd);

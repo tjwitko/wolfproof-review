@@ -797,6 +797,36 @@ function span(ms) {
   return s % 60 === 0 ? `${s / 60} minute${s === 60 ? "" : "s"}` : `${s} second${s === 1 ? "" : "s"}`;
 }
 
+/** Whether this repository has a commit by you, and so whether a local review may run wolfproof in it
+ * without asking. wolfproof runs a repository's code, and on this machine that code can reach your
+ * files, your keychain and your tokens. "You" is user.email in your own git config, global or system,
+ * never the repository's: a repository that arrives with its own .git could name anyone there. Your
+ * commit is one HEAD reaches whose author is that address, whole and in any case. When that cannot be
+ * told (no user.email, git fails) the answer is no, with the reason. This catches the ordinary case,
+ * a repository someone else wrote and you cloned. It is not a defence against one built to pass it:
+ * an author's address is whatever its committer wrote. `run(args)` returns git's stdout, or null when
+ * git did not exit 0. */
+export function ownRepository(run) {
+  const email = (run(["config", "--global", "--includes", "user.email"]) ?? run(["config", "--system", "--includes", "user.email"]) ?? "").trim();
+  if (!email) return { own: false, why: "your git config names no user.email, so whether you wrote any of this repository could not be told" };
+  const hit = run(["log", "-1", "--format=%H", "--fixed-strings", "--regexp-ignore-case", `--author=<${email}>`, "HEAD", "--"]);
+  if (hit === null) return { own: false, why: "git could not read this repository's history, so whether you wrote any of it could not be told" };
+  if (!hit.trim()) return { own: false, why: "no commit in this branch's history is by you (the user.email in your git config)" };
+  return { own: true };
+}
+
+/** What a local review says in place of running wolfproof, in a repository with no commit by you. */
+export function heldNote(why) {
+  return (
+    `wolfproof did not run: ${why}. wolfproof runs a repository's code: its tests, CodeQL's build of it when ` +
+    `CodeQL is on, the Terraform providers and data "external" programs its configuration names, and its own ` +
+    `node_modules/wolfproof if it has one. On this machine that code can reach your files, keychain and tokens. ` +
+    `Review a repository you did not write in CI, with wolfproof-review's workflow, not here. There are no scanner ` +
+    `findings; the review uses the rulebook alone. If the repository is yours, or you accept running its code ` +
+    `here, run /wolfproof-review again with --trust.`
+  );
+}
+
 /** Why wolfproof gave the review no result, from what spawnSync returned. */
 export function scanNote(r, via, timeoutMs) {
   const head = `wolfproof, from ${via},`;
