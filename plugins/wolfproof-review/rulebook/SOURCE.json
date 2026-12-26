@@ -1,7 +1,7 @@
 {
   "repository": "tjwitko/wolfproof",
-  "tag": "v1.25.2",
-  "commit": "7c2eeeec9f4e7466788039fead5a47cdd32e24a7",
+  "tag": "v1.26.0",
+  "commit": "7b04b928a6163f0233b2254871aecb5fe1a29dd0",
   "path": "docs/checks.md",
   "note": "A copy of wolfproof's rulebook at the tag the review workflow pins, and the commit that tag points to. CI fails if the file differs from the one at that tag, or the tag no longer points to that commit. /wolfproof-review --setup installs this commit."
 }

@@ -46,7 +46,7 @@ permissions:
   pull-requests: write
 jobs:
   wolfproof-review:
-    uses: tjwitko/wolfproof-review/.github/workflows/review.yml@v0.3.23
+    uses: tjwitko/wolfproof-review/.github/workflows/review.yml@v0.3.24
     secrets:
       REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
 ```
@@ -66,7 +66,7 @@ That is all, for Claude Sonnet 5.5 through Anthropic's API. Optional inputs, und
 With OpenAI, for example:
 
 ```yaml
-    uses: tjwitko/wolfproof-review/.github/workflows/review.yml@v0.3.23
+    uses: tjwitko/wolfproof-review/.github/workflows/review.yml@v0.3.24
     with:
       provider: openai
       model: gpt-5.1
@@ -90,7 +90,7 @@ is easy to read as "reviewed, nothing found", so a repository that relies on the
 the check to fail instead:
 
 ```yaml
-    uses: tjwitko/wolfproof-review/.github/workflows/review.yml@v0.3.23
+    uses: tjwitko/wolfproof-review/.github/workflows/review.yml@v0.3.24
     with:
       on-unfinished: fail
 ```
@@ -226,7 +226,7 @@ comments in the chat instead of posting them.
 
   A review looks in three places, in this order:
   - **the project's own install,** `node_modules/wolfproof`
-    (`npm install --save-dev github:tjwitko/wolfproof#v1.25.2`), since it is the version the project
+    (`npm install --save-dev github:tjwitko/wolfproof#v1.26.0`), since it is the version the project
     chose;
   - **`WOLFPROOF_BIN`,** for a copy of your own. Set it to wolfproof's directory, to its
     `bin/validate.mjs`, or to a command on your `PATH` such as `wolfproof`, where Claude Code's
