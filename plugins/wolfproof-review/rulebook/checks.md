@@ -940,7 +940,9 @@ cpp-httplib, Crow, Drogon.
 
 `sast` runs Semgrep with this project's own rules. Only the rules that trace data from an HTTP
 request to the dangerous call block. A URL whose scheme and host are fixed in the code, with request
-data only in the path, is not SSRF and is not reported. Neither `.semgrepignore` nor an inline
+data only in the path, is not SSRF and is not reported. A Go handler is read with a name or without
+one, except one without a name inside a function that takes `*testing.T`, `*testing.B` or `testing.TB`:
+a server a test makes for itself reads what the test sends. Neither `.semgrepignore` nor an inline
 `# nosemgrep` hides code from it. A file that is a symbolic link is scanned as the file it points to,
 once, when that file is in the project and named as code, and a finding is reported at that file.
 This holds for a link into a directory the other checks skip, such as `node_modules` or a declared
@@ -963,11 +965,15 @@ where there is one.
 **How it is calibrated.** The [calibration corpus](development.md#the-calibration-corpus) holds the
 rules to known answers at pinned commits:
 
-- Across sixteen real applications — about 26,700 files, in every language the rules cover except
+- Across 22 real applications — about 29,200 files, in every language the rules cover except
   C++ — they block twice, both on Jellyfin's admin endpoint that writes a file where the request
   says, which is what the rule describes.
-- They find the documented vulnerabilities in the deliberately vulnerable WebGoat (3), RailsGoat
-  (6), Juice Shop (11), PyGoat (8) and dvcsharp-api (2).
+- In six deliberately vulnerable applications they block 77 times. Each finding was read against the
+  application's source, and 70 are real: OWASP's WebGoat (13 of 13), RailsGoat (8 of 8), PyGoat
+  (10 of 10) and Juice Shop (8 of 11), DVWA (29 of 33) and dvcsharp-api (2 of 2). The other seven are
+  code guarded by a check or a lookup, which taint analysis does not see.
+- These counts say what the rules report, not how many of those applications' vulnerabilities they
+  miss.
 
 ### Dependencies
 
@@ -1180,7 +1186,10 @@ The default mode reads the tree only. → [Factory mode](factory-mode.md#credent
 Control: terraform-guard (`terraform`, `checkov`).
 
 **Blocks on:** Terraform plan and policy violations on AWS — a security group or EKS API open to
-`0.0.0.0/0`, for instance. A plan that cannot authenticate is reported as unscanned, never clean.
+`0.0.0.0/0`, for instance. SSH, Remote Desktop, a common database port or every port open to everyone
+blocks in a security group and its rules, the default security group, a Lightsail instance's public
+ports, a GameLift fleet and, for SSH, an EKS node group's remote access. A plan that cannot
+authenticate is reported as unscanned, never clean.
 A variable with no value is given a placeholder so that a scan-only plan can run, and a rule that
 reads an attribute set from one judged the placeholder: each such attribute is named as not checked,
 with its variable and rule (not-checked, so it blocks in factory mode), and the deployer's value is
@@ -1409,15 +1418,40 @@ Listed so that a clean verdict is read for what it is.
   advisories. Measured per language: in Go a call into another package (`store.Find(x)`) is an
   advisory, as is a method call; in JavaScript and TypeScript a helper called through its module
   object (`db.findUser(x)`) is an advisory, and the same helper imported and called bare blocks when
-  the project defines that name once; in C and C++ only bare calls are followed. A value passed by
-  name — `run_query(db, name=x)` in Python, `name = x` in Kotlin, `name: x` in C# and PHP — is followed
-  like a positional one. Not followed: data that reaches a helper only through a call on an object. Some advisories are not injections: Semgrep
-  assumes a function's result carries its arguments' taint, so a helper that builds a query with
-  bindings from a value, or an Arel predicate, can be summarised as a sink.
+  the import names the file that defines it, by a relative path or an alias that ends in the file's own
+  (`@/lib/shell` for `lib/shell.ts`), or the project defines that name once; in C and C++ only
+  bare calls are followed. In JavaScript and TypeScript the helper can be a declaration, an arrow
+  function or function expression under a name, or a function set on `this`, `exports` or an object,
+  and the name means what the nearest scope says. A parameter of the same name whose default is not the
+  helper, a variable of it that holds something else, and one imported from an outside package the
+  project depends on are not the helper, so the call is an advisory, as is `this.run(x)` where no object
+  is given the function `run`. Another function of the name is not the helper either where it uses only
+  its own names, packages and what the language has, and cannot call a function it is given: what else it
+  takes is only read as a value or given back, and so are the parts of an object it takes apart. Any other
+  can pass the value on, and the call blocks if the helper is the project's only method or declaration of
+  the name. A variable or a member of `this` that is given the helper (`const run = lib.run`,
+  `this.run = run.bind(this)`) is the helper, also where it can hold another value too
+  (`let run = null; run = lib.run`, `lib.run || other`). With two `function` declarations of the name, or
+  a method that the constructor or a field always replaces, the call is an advisory. What
+  an unrelated object has under the name (`state.run = false`) changes nothing, except a method of that
+  name in another class or object, with which `this.run(x)` is an advisory. A method the class does not
+  have itself is the one of the class it `extends`, where that class can be found. A package is the project's
+  own where a `package.json` in the project has that name. A helper there that is called, and whose
+  definition could not be read, is reported as not checked, and the run exits 3, as is a script that
+  wolfproof's own reader fails on. A value passed by name
+  — `run_query(db, name=x)` in Python, `name = x` in Kotlin, `name: x` in C# and PHP — is followed like
+  a positional one. Not followed: data that reaches a helper only through a call on an object. Some
+  advisories are not injections: Semgrep assumes a function's result carries its arguments' taint, so a
+  helper that builds a query with bindings from a value, or an Arel predicate, can be summarised as a
+  sink.
 - **Other classes of injection.** Shell, SQL, evaluators, SSRF and path traversal are covered, and
   an XML parser configured to resolve external entities is an advisory. The evaluators include the
-  loaders that run what they load (`pickle.loads`, `yaml.load`, Ruby's `Marshal.load` and
-  `YAML.load`, PHP's `unserialize`, Kotlin's `ObjectInputStream`), and the calls that choose a
+  loaders that run what they load (`pickle.loads`; PyYAML's `yaml.load` and `yaml.load_all` with no
+  loader named or with `Loader`, `UnsafeLoader` or their C versions, and `yaml.unsafe_load` and
+  `yaml.unsafe_load_all`, but not `FullLoader`, which builds no arbitrary object since PyYAML 5.4 (the
+  dependency check reports the older versions); Ruby's `Marshal.load` and `Marshal.restore`, and `load`, `unsafe_load` and
+  `load_stream` of `YAML` or `Psych`; PHP's `unserialize`, unless its options allow no class; Kotlin's
+  `ObjectInputStream`), and the calls that choose a
   method or class by name in Ruby (`send`, `public_send`, `Object.const_get`, `constantize`), C#
   (`Type.GetType`) and PHP (`call_user_func`). Cross-site scripting is not covered: templates escape
   by default, so what is worth checking is the escape hatches (`|safe`, `Markup()`,
@@ -1444,7 +1478,7 @@ Listed so that a clean verdict is read for what it is.
 - **Memory safety in C and C++.** Beyond `gets()`, buffer overflows, use-after-free and integer
   overflow are not checked: the patterns that find them flag most C code, and a check that blocks most
   projects gets switched off. A sanitiser build (`-fsanitize=address`) and a fuzzer find them better.
-- **Proof that the Go, Rust, C and C++ rules find injection in real code.** They are tested on
+- **Proof that the Go, Rust, Kotlin, C and C++ rules find injection in real code.** They are tested on
   annotated samples and on real projects with none, which shows they do not over-fire; no
   deliberately vulnerable application in those languages is in the calibration corpus, so nothing
   shows they catch a real one. C++ has no real application in it at all.
