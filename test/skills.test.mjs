@@ -794,7 +794,8 @@ function fakeSetup(mode, rep) {
   writeFileSync(path.join(home, "report.json"), JSON.stringify(rep || report()));
   return { home, bin };
 }
-const runCli = (args, env) => spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8", env });
+// TMPDIR is passed on, so that the CLI's temporary files go where the tests' own do, not to /tmp.
+const runCli = (args, env) => spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8", env: { TMPDIR: tmpdir(), ...env } });
 
 test("skills-scan: SkillSpector gets the key as ANTHROPIC_API_KEY and nothing else of the job's", () => {
   const repo = tmp();
