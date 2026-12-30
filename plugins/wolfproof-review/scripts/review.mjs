@@ -262,7 +262,7 @@ async function summary(o) {
     onUnfinished: unfinishedMode(o["on-unfinished"]),
   };
   let previous = "";
-  // Only for the comparison with the first review. Without it the summary says nothing of one.
+  // Only for the comparison with an earlier review. Without it the summary says nothing of one.
   if (o.post) previous = await findSummary().then((c) => c?.body || "", () => "");
   const body = renderSummary(sorted, { review: shown, skills: skillsSection(o), previous });
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, body.replace(/^<!--.*-->\n/, "") + "\n");

@@ -21,7 +21,7 @@ question: what did this change add or touch?
     findings, for the code owners to review. `/wolfproof-review --all` lists them (see
     [Audit the whole repository](#audit-the-whole-repository)). wolfproof still scans the whole
     repository, since some problems only show across files, so the note also says when that number
-    has gone up since the pull request's first review.
+    has gone up since an earlier review of the pull request (one where every check ran).
   - With no model's review (no key, a fork, or a review that did not finish), the other findings in
     the files the pull request touched are listed too, folded.
 - **Inline comments from the model**, on changed lines only, up to 15 per run. Each one names the

@@ -182,7 +182,7 @@ const summaryOf = (messages, d, extra = {}, meta = {}) => renderSummary(sortFind
 
 test("a finding with no line in a file the change modified is never called someone else's", () => {
   const body = summaryOf(["workload identity: app.js: a password", "workload identity: app.js: a password", "sast: x: app.js:90."], hunk("app.js"));
-  assert.match(body, /\*\*no finding on this change\*\*/);
+  assert.match(body, /\*\*no finding on this change's lines, and 2 blocking that may be from it\*\*/);
   assert.match(body, /<details><summary>May be from this change: 2 blocking finding\(s\) the scanner gives no line for<\/summary>\n\n- \*\*blocking\*\* · \*\*workload identity\*\*: app\.js: a password — `app\.js` \(2 times\)\n/);
   assert.match(body, /Not part of this pull request's changes: 1 other blocking/);
 });
@@ -211,20 +211,29 @@ test("without a model's review, the other findings in the files the change touch
   }
 });
 
-test("a rise in the findings outside the change since the first review is said, on every later push", () => {
+test("a rise in the findings outside the change since an earlier review is said, on every later push", () => {
   const one = ["sast: x: lib.js:3."];
   const two = [...one, "sast: y: lib.js:7."];
   const first = summaryOf(one, hunk("app.js"));
   assert.ok(first.startsWith(`${MARKER}<!-- wolfproof-review:outside 1 v1.26.1 -->\n`));
-  assert.doesNotMatch(first, /first review/);
+  assert.doesNotMatch(first, /earlier review/);
   const second = summaryOf(two, hunk("app.js"), { previous: first });
-  assert.match(second, /There were 1 at this pull request's first review\. Check whether this change, or an update of its branch, added the other 1\./);
+  assert.match(second, /There were 1 at an earlier review of this pull request\. Check whether this change, or an update of its branch, added the other 1\./);
   assert.match(summaryOf(two, hunk("app.js"), { previous: second }), /There were 1 at/, "the next push still says so");
-  assert.doesNotMatch(summaryOf(one, hunk("app.js"), { previous: second }), /first review/);
+  assert.doesNotMatch(summaryOf(one, hunk("app.js"), { previous: second }), /earlier review/);
   // Another wolfproof counts differently: start again from this one.
   const moved = summaryOf(two, hunk("app.js"), { previous: first }, { wolfproof: "v1.27.0" });
-  assert.doesNotMatch(moved, /first review/);
+  assert.doesNotMatch(moved, /earlier review/);
   assert.deepEqual(baselineIn(moved), { outside: 2, wolfproof: "v1.27.0" });
+  // Some fixed, then others added: a rise from the fewest, though not from the first.
+  const four = [...two, "sast: z: lib.js:8.", "sast: w: lib.js:9."];
+  const fewer = summaryOf(one, hunk("app.js"), { previous: summaryOf(four, hunk("app.js")) });
+  assert.match(summaryOf(two, hunk("app.js"), { previous: fewer }), /There were 1 at an earlier review/);
+  // A scan that did not finish finds fewer, and does not set the number.
+  for (const cut of [{ exitCode: 3 }, { couldNotRun: ["sast: semgrep is not installed"] }]) {
+    const part = renderSummary(sortFindings({ result: { ...blocked(...one), ...cut }, diff: hunk("app.js"), files: ["app.js", "lib.js"], meta: { wolfproof: "v1.26.1" } }), { previous: summaryOf(two, hunk("app.js")) });
+    assert.deepEqual(baselineIn(part), { outside: 2, wolfproof: "v1.26.1" });
+  }
   // A push whose scan left no result keeps the baseline.
   const none = renderSummary(sortFindings({ result: null, diff: "", files: [], meta: { wolfproof: "v1.26.1" } }), { previous: first });
   assert.deepEqual(baselineIn(none), { outside: 1, wolfproof: "v1.26.1" });

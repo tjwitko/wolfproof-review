@@ -414,7 +414,8 @@ export function placeOf(f) {
 }
 
 // What the summary keeps in its own comment to compare the next push with: how many blocking findings
-// were outside the change at the pull request's first review, and which wolfproof counted them.
+// were outside the change at the review of this pull request that had the fewest, and which wolfproof
+// counted them. The fewest, not the first: after some are fixed, new ones must still show as a rise.
 // Read only from beside the marker that opens the comment: a file's name could spell it further down.
 const BASELINE = /^<!-- wolfproof-review:summary --><!-- wolfproof-review:outside (\d{1,7}) (v[0-9][0-9A-Za-z.+-]{0,40}) -->/;
 
@@ -436,6 +437,8 @@ export function renderSummary(sorted, { review = { status: "not-run" }, skills =
   const out = [MARKER, "### wolfproof review", ""];
   const placed = { change: [], unplaced: [], other: [] };
   for (const f of sorted.findings) placed[placeOf(f)].push(f);
+  // An advisory with no line is a note about the project or the file, and only counted.
+  const unplaced = placed.unplaced.filter((f) => f.severity === "blocking");
   const blockingIn = (list) => list.filter((f) => f.severity === "blocking").length;
   // First, so nobody reads a list of comments as the whole review when it is part of one.
   if (reviewOutcome(review.status) === "unfinished") out.push(unfinishedLine(review), "");
@@ -444,7 +447,7 @@ export function renderSummary(sorted, { review = { status: "not-run" }, skills =
   } else {
     const s = sorted.scan;
     out.push(
-      `wolfproof ${m.wolfproof || ""} scanned${head}: **${placed.change.length ? `${placed.change.length} finding(s) on this change, ${blockingIn(placed.change)} blocking` : "no finding on this change"}**${s.outcome === "incomplete" ? ", and the scan did not finish every check" : ""}. ` +
+      `wolfproof ${m.wolfproof || ""} scanned${head}: **${placed.change.length ? `${placed.change.length} finding(s) on this change, ${blockingIn(placed.change)} blocking` : "no finding on this change's lines"}${unplaced.length ? `, and ${unplaced.length} blocking that may be from it` : ""}**${s.outcome === "incomplete" ? ", and the scan did not finish every check" : ""}. ` +
         `This review is comment-only: no finding fails the build.`
     );
     if (s.error) out.push("", `> wolfproof stopped early: ${escapeMd(firstLine(s.error, 300))}`);
@@ -468,8 +471,6 @@ export function renderSummary(sorted, { review = { status: "not-run" }, skills =
   const fold = (title, list) => out.push("", `<details><summary>${title}</summary>`, "", ...lines(list), "", "</details>");
 
   if (placed.change.length) out.push("", `#### On this change (${placed.change.length})`, "", ...lines(placed.change));
-  // An advisory with no line is a note about the project or the file, and only counted.
-  const unplaced = placed.unplaced.filter((f) => f.severity === "blocking");
   if (unplaced.length) fold(`May be from this change: ${unplaced.length} blocking finding(s) the scanner gives no line for`, unplaced);
 
   const outside = blockingIn(placed.other);
@@ -482,7 +483,7 @@ export function renderSummary(sorted, { review = { status: "not-run" }, skills =
       `> **Not part of this pull request's changes: ${outside} other blocking finding(s) in this repository.** They are on lines this pull request did not add or modify. **The code owners should review them.** Run \`/wolfproof-review --all\` for the full list ([how](https://github.com/tjwitko/wolfproof-review#audit-the-whole-repository)).`
     );
     if (same && outside > before.outside) {
-      out.push(">", `> There were ${before.outside} at this pull request's first review. Check whether this change, or an update of its branch, added the other ${outside - before.outside}.`);
+      out.push(">", `> There were ${before.outside} at an earlier review of this pull request. Check whether this change, or an update of its branch, added the other ${outside - before.outside}.`);
     }
   }
   // With no model to read the files the change touched, their other findings stay readable here.
@@ -517,7 +518,9 @@ export function renderSummary(sorted, { review = { status: "not-run" }, skills =
   if (skills) out.push(skills);
   out.push("", `<sub>[wolfproof-review](https://github.com/tjwitko/wolfproof-review) ${m.reviewVersion || ""} · rules from wolfproof's checks.md</sub>`);
 
-  const keep = same ? before : sorted.scan.ran && sorted.scan.outcome !== "incomplete" ? { outside, wolfproof: m.wolfproof } : before;
+  // A scan that did not finish finds fewer, so it never sets the number.
+  const finished = sorted.scan.ran && sorted.scan.outcome !== "incomplete" && !sorted.scan.couldNotRun.length;
+  const keep = !finished ? before : { outside: same ? Math.min(before.outside, outside) : outside, wolfproof: m.wolfproof };
   const opening = keep ? `${MARKER}<!-- wolfproof-review:outside ${keep.outside} ${keep.wolfproof} -->` : MARKER;
   if (baselineIn(opening)) out[0] = opening;
 
