@@ -13,7 +13,7 @@ name: wolfproof review
 #     pull-requests: write
 #   jobs:
 #     wolfproof-review:
-#       uses: tjwitko/wolfproof-review/.github/workflows/review.yml@v0.3.26
+#       uses: tjwitko/wolfproof-review/.github/workflows/review.yml@v0.3.27
 #       secrets:
 #         REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
 #
@@ -76,8 +76,8 @@ on:
 env:
   # The release this file belongs to, and the wolfproof it pins. test/consistency.test.mjs checks
   # both against the plugin's version, the rulebook copy and the `uses:` lines below.
-  REVIEW_VERSION: v0.3.26
-  WOLFPROOF_VERSION: v1.26.1
+  REVIEW_VERSION: v0.3.27
+  WOLFPROOF_VERSION: v1.26.2
 
 jobs:
   scan:
@@ -102,13 +102,13 @@ jobs:
       - name: Install wolfproof's scanners
         id: tooling
         continue-on-error: true
-        uses: tjwitko/wolfproof/.github/actions/control-tooling@v1.26.1
+        uses: tjwitko/wolfproof/.github/actions/control-tooling@v1.26.2
 
       # Blocked and incomplete both fail this step; the review reads the result either way.
       - name: Run wolfproof
         id: gate
         continue-on-error: true
-        uses: tjwitko/wolfproof@v1.26.1
+        uses: tjwitko/wolfproof@v1.26.2
 
       - name: Collect the result and the change
         if: ${{ !cancelled() }}
