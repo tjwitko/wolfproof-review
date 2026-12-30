@@ -20,7 +20,7 @@ author can fix them before it merges. You are not reviewing the rest of the code
   - `changed-file`: in a file this change touched, but not on a changed line; or, with `related`
     files and no location, about a file kind the change edited, such as a dependency finding when
     `package.json` changed.
-  - `elsewhere`: untouched by this change. A summary comment already lists these. Ignore them.
+  - `elsewhere`: untouched by this change. A summary comment already counts these. Ignore them.
 - **The rulebook**: wolfproof's `checks.md`. It says what each check looks for and why it matters.
   It is your guideline for what counts as a defect.
 - **The code** at the change's head, to read around each changed line.
@@ -33,7 +33,8 @@ author can fix them before it merges. You are not reviewing the rest of the code
    - If you are confident it is a false positive, comment briefly with why, starting "Scanner finding,
      probably not a problem:". Scanners are wrong sometimes, and saying why saves the author time.
 3. For each `changed-file` finding, comment only if the changed lines cause it, worsen it or depend on
-   it. Otherwise leave it to the summary.
+   it. The summary only counts the ones on lines the change left alone, so a comment is the only place
+   the author reads that this change caused one.
 4. Read the changed lines themselves against the rulebook, and look for what its checks describe that
    the scanners did not report. For example: request data reaching SQL, a shell, a file path, a URL
    fetch or an XML parser; a new route or handler with no authentication; a credential written into

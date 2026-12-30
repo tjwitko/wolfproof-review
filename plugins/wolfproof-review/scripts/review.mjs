@@ -35,7 +35,7 @@ import { fileURLToPath } from "node:url";
 import { sortFindings, auditFindings, renderSummary, buildPrompt, buildAuditPrompt, offDiff, parseDiff, changedFromPatches, diffDisagreement, localDirName, STAMP, wolfproofCommand, reviewOutcome, finalStatus, setupRoot, scanTimeout, scanNote, ownRepository, heldNote, ignoredBy } from "./lib.mjs";
 import { SKILLSPECTOR, SKILLS_MEASURED, planUnits, changedPaths, stageUnit, readReport, headIn, inlineFindings, commentBody, fingerprint, renderSkills, validResult } from "./skills.mjs";
 import { installWolfproof, installedTags, missingTools } from "./setup.mjs";
-import { botReviewComments, postInlineComment, pullFiles, upsertSummary } from "./github.mjs";
+import { botReviewComments, postInlineComment, pullFiles, findSummary, upsertSummary } from "./github.mjs";
 import { makeTools, runReview, logSafe } from "./agent.mjs";
 import { adapter } from "./providers.mjs";
 import { relayTarget, relayNotChecked, startRelay } from "./skills-relay.mjs";
@@ -261,7 +261,10 @@ async function summary(o) {
     maxInputTokens: ran?.maxInputTokens ?? undefined,
     onUnfinished: unfinishedMode(o["on-unfinished"]),
   };
-  const body = renderSummary(sorted, { review: shown, skills: skillsSection(o) });
+  let previous = "";
+  // Only for the comparison with the first review. Without it the summary says nothing of one.
+  if (o.post) previous = await findSummary().then((c) => c?.body || "", () => "");
+  const body = renderSummary(sorted, { review: shown, skills: skillsSection(o), previous });
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, body.replace(/^<!--.*-->\n/, "") + "\n");
   else process.stdout.write(body + "\n");
   if (o.post) {

@@ -11,10 +11,19 @@ question: what did this change add or touch?
 
 ## What a review looks like
 
-- **One summary comment**, rewritten on every push. It has three sections:
-  - findings on lines the pull request added or modified;
-  - findings in files it touched;
-  - a folded list of blocking findings already in the repository, untouched by the change.
+- **One summary comment**, rewritten on every push. It lists what is on the change, and only
+  counts the rest:
+  - **On this change:** findings on lines the pull request added or modified, in files it created, or
+    about a package file it edited.
+  - **May be from this change,** folded: blocking findings the scanner gives no line for, in a file the pull
+    request modified or in no file at all.
+  - **Not part of this pull request's changes:** one note in bold with the number of other blocking
+    findings, for the code owners to review. `/wolfproof-review --all` lists them (see
+    [Audit the whole repository](#audit-the-whole-repository)). wolfproof still scans the whole
+    repository, since some problems only show across files, so the note also says when that number
+    has gone up since the pull request's first review.
+  - With no model's review (no key, a fork, or a review that did not finish), the other findings in
+    the files the pull request touched are listed too, folded.
 - **Inline comments from the model**, on changed lines only, up to 15 per run. Each one names the
   wolfproof rule it falls under and suggests a fix.
   - For each scanner finding on a changed line, the model reads the code. It says whether the finding
