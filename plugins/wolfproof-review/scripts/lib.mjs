@@ -15,11 +15,13 @@ const SUMMARY_LIMIT = 60000; // GitHub rejects a comment body over 65,536 charac
  * Each hunk header's counts say how many body lines follow, and exactly that many are consumed, so a
  * "+++ " or "diff --git " line counts as a header only between hunks. Inside a hunk it is the
  * content of a changed line: an added line reading "++ b/other.py" is "+++ b/other.py" in the diff.
- * @returns {Map<string, {ranges: Array<[number, number]>, deleted: boolean}>}
+ * `added` is set on a file the diff creates: every line of it is the change's.
+ * @returns {Map<string, {ranges: Array<[number, number]>, deleted: boolean, added?: true}>}
  */
 export function parseDiff(text) {
   const files = new Map();
   let current = null;
+  let added = false;
   let oldLeft = 0;
   let newLeft = 0;
   for (const line of String(text || "").split("\n")) {
@@ -41,6 +43,11 @@ export function parseDiff(text) {
     }
     if (line.startsWith("diff --git ")) {
       current = null;
+      added = false;
+      continue;
+    }
+    if (line === "--- /dev/null") {
+      added = true;
       continue;
     }
     if (line.startsWith("+++ ")) {
@@ -54,6 +61,7 @@ export function parseDiff(text) {
       }
       const file = unquote(target).replace(/^b\//, "");
       current = files.get(file) || { ranges: [], deleted: false };
+      if (added) current.added = true;
       files.set(file, current);
       continue;
     }
@@ -296,6 +304,7 @@ export function sortFindings({ result, diff, files, root = "", ignore = [], meta
       .map((l) => ({
         ...l,
         group: onChangedLine(changed, l.file, l.line) ? "changed-line" : changed.has(l.file) ? "changed-file" : "elsewhere",
+        ...(!l.line && changed.get(l.file)?.added ? { added: true } : {}),
       }));
     if (all.length && !locations.length) {
       out.counts.ignored++;
@@ -386,14 +395,51 @@ function unfinishedLine(c) {
 }
 
 /**
+ * Which part of the summary a finding belongs in:
+ * - "change": on a line the change added or modified, in a file it created, or about a kind of file it
+ *   edited (a dependency finding when it edits package.json);
+ * - "unplaced": the scanner gives no line in a file the change modified, or names no file at all, so
+ *   nobody can say from the finding whether the change caused it. Never counted as someone else's;
+ * - "other": on lines the change did not touch.
+ */
+export function placeOf(f) {
+  if (f.group === "changed-line" || f.related.length) return "change";
+  const touched = f.locations.filter((l) => l.group === "changed-file");
+  // A package file the change edited, named with no line: about this change as much as one not named.
+  const kind = RELATED.find((r) => r.check.test(f.check));
+  if (touched.some((l) => l.added || (!l.line && kind?.file.test(l.file)))) return "change";
+  // One about a known kind of file, none of which this change edits, is not from this change.
+  if (!f.locations.length) return kind ? "other" : "unplaced";
+  return touched.some((l) => !l.line) ? "unplaced" : "other";
+}
+
+// What the summary keeps in its own comment to compare the next push with: how many blocking findings
+// were outside the change at the review of this pull request that had the fewest, and which wolfproof
+// counted them. The fewest, not the first: after some are fixed, new ones must still show as a rise.
+// Read only from beside the marker that opens the comment: a file's name could spell it further down.
+const BASELINE = /^<!-- wolfproof-review:summary --><!-- wolfproof-review:outside (\d{1,7}) (v[0-9][0-9A-Za-z.+-]{0,40}) -->/;
+
+/** The baseline in an earlier summary comment, or null. */
+export function baselineIn(body) {
+  const m = BASELINE.exec(String(body || ""));
+  return m ? { outside: Number(m[1]), wolfproof: m[2] } : null;
+}
+
+/**
  * The one summary comment, rewritten on each push.
  * @param {object} sorted sortFindings' output
- * @param {{ review?: {status: string, model?: string, posted?: number, offDiff?: Array<{path: string, line: number}>, note?: string, stopped?: string, maxInputTokens?: number, onUnfinished?: string} }} extra
+ * @param {{ review?: {status: string, model?: string, posted?: number, offDiff?: Array<{path: string, line: number}>, note?: string, stopped?: string, maxInputTokens?: number, onUnfinished?: string}, skills?: string, previous?: string }} extra
+ *   previous: the summary comment an earlier push left, if there is one
  */
-export function renderSummary(sorted, { review = { status: "not-run" }, skills = "" } = {}) {
+export function renderSummary(sorted, { review = { status: "not-run" }, skills = "", previous = "" } = {}) {
   const m = sorted.meta || {};
   const head = m.head ? ` \`${String(m.head).slice(0, 7)}\`` : "";
   const out = [MARKER, "### wolfproof review", ""];
+  const placed = { change: [], unplaced: [], other: [] };
+  for (const f of sorted.findings) placed[placeOf(f)].push(f);
+  // An advisory with no line is a note about the project or the file, and only counted.
+  const unplaced = placed.unplaced.filter((f) => f.severity === "blocking");
+  const blockingIn = (list) => list.filter((f) => f.severity === "blocking").length;
   // First, so nobody reads a list of comments as the whole review when it is part of one.
   if (reviewOutcome(review.status) === "unfinished") out.push(unfinishedLine(review), "");
   if (!sorted.scan.ran) {
@@ -401,7 +447,7 @@ export function renderSummary(sorted, { review = { status: "not-run" }, skills =
   } else {
     const s = sorted.scan;
     out.push(
-      `wolfproof ${m.wolfproof || ""} scanned${head}: **${s.outcome}** for the whole repository (${s.blocking ?? "?"} blocking). ` +
+      `wolfproof ${m.wolfproof || ""} scanned${head}: **${placed.change.length ? `${placed.change.length} finding(s) on this change, ${blockingIn(placed.change)} blocking` : "no finding on this change's lines"}${unplaced.length ? `, and ${unplaced.length} blocking that may be from it` : ""}**${s.outcome === "incomplete" ? ", and the scan did not finish every check" : ""}. ` +
         `This review is comment-only: no finding fails the build.`
     );
     if (s.error) out.push("", `> wolfproof stopped early: ${escapeMd(firstLine(s.error, 300))}`);
@@ -412,23 +458,40 @@ export function renderSummary(sorted, { review = { status: "not-run" }, skills =
     out.push("", "> ⚠️ The scan job's diff did not match the pull request's commits, so this review used the diff it computed itself. The pull request's code runs in the scan job and may have changed the scan's files.");
   }
 
-  const section = (group, title, open) => {
-    const list = sorted.findings.filter((f) => f.group === group && (group !== "elsewhere" || f.severity === "blocking"));
-    if (!list.length) return;
-    const text = (f) => (f.message.startsWith(`${f.check}: `) ? f.message.slice(f.check.length + 2) : f.message);
-    const lines = list.map((f) => `- ${f.severity === "blocking" ? "**blocking**" : "advisory"} · **${escapeMd(f.check)}**: ${escapeMd(firstLine(text(f)))}${where(f, group)}`);
-    if (open) out.push("", `#### ${title} (${list.length})`, "", ...lines);
-    else out.push("", `<details><summary>${title} (${list.length})</summary>`, "", ...lines, "", "</details>");
+  // One line per message, however often the scanner repeats it (one it gives no line for repeats alike).
+  const text = (f) => (f.message.startsWith(`${f.check}: `) ? f.message.slice(f.check.length + 2) : f.message);
+  const lines = (list, group) => {
+    const seen = new Map();
+    for (const f of list) {
+      const line = `- ${f.severity === "blocking" ? "**blocking**" : "advisory"} · **${escapeMd(f.check)}**: ${escapeMd(firstLine(text(f)))}${where(f, group || f.group)}`;
+      seen.set(line, (seen.get(line) || 0) + 1);
+    }
+    return [...seen].map(([line, n]) => (n > 1 ? `${line} (${n} times)` : line));
   };
-  section("changed-line", "On lines this change added or modified", true);
-  section("changed-file", "In files this change touched, not on changed lines", true);
-  section("elsewhere", "Already in the repository, untouched by this change (blocking findings only)", false);
-  const quiet = sorted.findings.filter((f) => f.group === "elsewhere" && f.severity !== "blocking").length;
-  if (sorted.scan.ran && !sorted.findings.some((f) => f.group !== "elsewhere")) {
-    out.push("", "No scanner finding is on a line or file this change touched.");
+  const fold = (title, list) => out.push("", `<details><summary>${title}</summary>`, "", ...lines(list), "", "</details>");
+
+  if (placed.change.length) out.push("", `#### On this change (${placed.change.length})`, "", ...lines(placed.change));
+  if (unplaced.length) fold(`May be from this change: ${unplaced.length} blocking finding(s) the scanner gives no line for`, unplaced);
+
+  const outside = blockingIn(placed.other);
+  const before = baselineIn(previous);
+  const same = before && before.wolfproof === m.wolfproof;
+  if (outside) {
+    out.push(
+      "",
+      `> [!IMPORTANT]`,
+      `> **Not part of this pull request's changes: ${outside} other blocking finding(s) in this repository.** They are on lines this pull request did not add or modify. **The code owners should review them.** Run \`/wolfproof-review --all\` for the full list ([how](https://github.com/tjwitko/wolfproof-review#audit-the-whole-repository)).`
+    );
+    if (same && outside > before.outside) {
+      out.push(">", `> There were ${before.outside} at an earlier review of this pull request. Check whether this change, or an update of its branch, added the other ${outside - before.outside}.`);
+    }
   }
-  if (quiet || sorted.counts.ignored) {
-    out.push("", `<sub>${quiet} advisory note(s) elsewhere in the repository not listed${sorted.counts.ignored ? `; ${sorted.counts.ignored} finding(s) in ignored paths` : ""}.</sub>`);
+  // With no model to read the files the change touched, their other findings stay readable here.
+  const touched = review.status === "ran" ? [] : placed.other.filter((f) => f.group === "changed-file");
+  if (touched.length) fold(`Not on changed lines, in files this change touched: ${touched.length} finding(s)`, touched);
+  const notes = [...placed.unplaced.filter((f) => !unplaced.includes(f)), ...placed.other.filter((f) => !touched.includes(f))].filter((f) => f.severity !== "blocking").length;
+  if (notes || sorted.counts.ignored) {
+    out.push("", `<sub>${notes} advisory note(s) not on this change, not listed${sorted.counts.ignored ? `; ${sorted.counts.ignored} finding(s) in ignored paths` : ""}.</sub>`);
   }
 
   const c = review;
@@ -454,6 +517,12 @@ export function renderSummary(sorted, { review = { status: "not-run" }, skills =
   }
   if (skills) out.push(skills);
   out.push("", `<sub>[wolfproof-review](https://github.com/tjwitko/wolfproof-review) ${m.reviewVersion || ""} · rules from wolfproof's checks.md</sub>`);
+
+  // A scan that did not finish finds fewer, so it never sets the number.
+  const finished = sorted.scan.ran && sorted.scan.outcome !== "incomplete" && !sorted.scan.couldNotRun.length;
+  const keep = !finished ? before : { outside: same ? Math.min(before.outside, outside) : outside, wolfproof: m.wolfproof };
+  const opening = keep ? `${MARKER}<!-- wolfproof-review:outside ${keep.outside} ${keep.wolfproof} -->` : MARKER;
+  if (baselineIn(opening)) out[0] = opening;
 
   let body = out.join("\n");
   if (body.length > SUMMARY_LIMIT) body = body.slice(0, SUMMARY_LIMIT) + "\n\n…(cut to fit GitHub's comment limit; the full list is in the job summary)\n";

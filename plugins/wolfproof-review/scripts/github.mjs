@@ -57,11 +57,17 @@ export async function pullFiles(env) {
   return all(c, `/repos/${c.repo}/pulls/${c.pr}/files`);
 }
 
+/** The summary comment an earlier run left, or undefined. */
+export async function findSummary(env) {
+  const c = config(env);
+  const comments = await all(c, `/repos/${c.repo}/issues/${c.pr}/comments`);
+  return comments.find((x) => x.user?.login === c.bot && String(x.body || "").startsWith(MARKER));
+}
+
 /** Create the summary comment, or edit the one an earlier run left. */
 export async function upsertSummary(body, env) {
   const c = config(env);
-  const comments = await all(c, `/repos/${c.repo}/issues/${c.pr}/comments`);
-  const mine = comments.find((x) => x.user?.login === c.bot && String(x.body || "").startsWith(MARKER));
+  const mine = await findSummary(env);
   if (mine) return call(c, "PATCH", `/repos/${c.repo}/issues/comments/${mine.id}`, { body });
   return call(c, "POST", `/repos/${c.repo}/issues/${c.pr}/comments`, { body });
 }

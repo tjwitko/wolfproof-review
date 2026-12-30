@@ -11,7 +11,7 @@ Status: phase 1. The reviewer runs on this repository's own pull requests; see "
 | | wolfproof gate | wolfproof-review |
 |---|---|---|
 | Judges | the whole repository | the lines this pull request changed |
-| Existing findings | block | listed once, in a summary, never blocking |
+| Existing findings | block | counted in a note for the code owners, never blocking; `--all` lists them |
 | Result | clean / blocked / incomplete, fails the build | comments; fails the build only if a team opts in (phase 3) |
 | Who decides | deterministic checks only | the checks, then a model reading the code |
 | Repository | `tjwitko/wolfproof` | `tjwitko/wolfproof-review` (new) |
@@ -36,7 +36,8 @@ Two jobs, so the job that runs the project's code never holds the API key.
    - `review.mjs sort` sorts every finding into three groups: **on a changed line**, **in a changed
      file**, and **already there**. Deterministic, no AI.
    - `review.mjs summary` posts one summary comment from that sort, updated in place on each push:
-     counts by check, the changed-line findings in full, the rest collapsed.
+     the findings on the change in full, the ones the scanner gives no line for folded, and the rest
+     as one count in a note for the code owners.
    - `review.mjs run` runs the `wolfproof-reviewer` agent from this repository's plugin, as plain API
      calls to the provider the team chose: Anthropic, or any OpenAI-compatible endpoint. The model
      gets the sorted findings, the diff and the rulebook, and posts inline comments with its
@@ -44,7 +45,7 @@ Two jobs, so the job that runs the project's code never holds the API key.
 
 **The model can add to the scanners' findings but cannot remove them.** The summary is written by a
 script, so a pull request that talks the model out of a finding (prompt injection in a comment or a
-string) still has that finding in the summary.
+string) still has that finding in the summary: listed when it is on the change, counted when not.
 
 ## What the model is told
 

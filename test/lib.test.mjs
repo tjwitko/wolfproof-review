@@ -14,7 +14,7 @@ import {
   checkOf,
   locationsIn,
   sortFindings,
-  renderSummary,
+  renderSummary, baselineIn,
   reviewOutcome,
   finalStatus,
   offDiff,
@@ -128,16 +128,19 @@ test("a run stopped at its input-token budget says so, with the budget and what 
   assert.doesNotMatch(body, /The review failed/);
 });
 
-test("the summary leads with changed lines and folds what was already there", () => {
+test("the summary lists what is on the change, and says the rest is for the code owners", () => {
   const s = sortFindings({ result, diff, files, root: "/work/legacy", meta: { head: "1234567890", wolfproof: "v1.15.0", reviewVersion: "v0.1.0" } });
   const body = renderSummary(s, { review: { status: "ran", model: "claude-sonnet-5-5", posted: 2, offDiff: [] } });
   assert.ok(body.startsWith(MARKER));
-  assert.match(body, /wolfproof v1\.15\.0 scanned `1234567`: \*\*blocked\*\*/);
-  const changed = body.indexOf("#### On lines this change added or modified");
-  const folded = body.indexOf("<details><summary>Already in the repository");
-  assert.ok(changed > 0 && folded > changed);
-  assert.match(body.slice(changed, folded), /`app\/views\.py:22`/);
-  assert.match(body.slice(folded), /command injection/);
+  assert.match(body, /wolfproof v1\.15\.0 scanned `1234567`: \*\*3 finding\(s\) on this change, 2 blocking\*\*/);
+  const changed = body.indexOf("#### On this change (3)");
+  const others = body.indexOf("> [!IMPORTANT]");
+  assert.ok(changed > 0 && others > changed);
+  assert.match(body.slice(changed, others), /`app\/views\.py:22`/);
+  assert.match(body.slice(changed, others), /check_dependencies.*`requirements\.txt`/, "a manifest the change edited");
+  assert.match(body.slice(others), /\*\*Not part of this pull request's changes: 2 other blocking finding\(s\) in this repository\.\*\*/);
+  assert.match(body.slice(others), /\*\*The code owners should review them\.\*\* Run `\/wolfproof-review --all`/);
+  assert.doesNotMatch(body, /command injection/, "a finding outside the change is counted, not listed");
   assert.match(body, /#### Review by `claude-sonnet-5-5`\n\n2 inline comment\(s\) on changed lines/);
 });
 
@@ -164,10 +167,78 @@ test("a file name in the summary stays inside its code span: spaces, backticks a
   const spaced = ["x", "ace.py"].join(" ");
   const evil = ["a`@someone`", "</details>.py"].join("\n");
   const r = { exitCode: 1, blocking: 2, findings: [{ severity: "blocking", message: `sast: x — ${spaced}:20` }, { severity: "blocking", message: `sast: y — ${evil}:1` }], advisories: [] };
-  const body = renderSummary(sortFindings({ result: r, diff: "", files: [spaced, evil] }), {});
+  const added = ['diff --git a/x b/x', `+++ b/${spaced}\t`, "@@ -20 +20 @@", "-a", "+b", 'diff --git a/y b/y', `+++ ${JSON.stringify(`b/${evil}`)}`, "@@ -1 +1 @@", "-a", "+b", ""].join("\n");
+  const body = renderSummary(sortFindings({ result: r, diff: added, files: [spaced, evil] }), {});
   assert.match(body, /`x ace\.py:20`/);
   assert.ok(body.includes("`` a`@someone`\\x0a</details>.py:1 ``"), body);
-  assert.equal(body.split("\n").filter((l) => l === "</details>").length, 1, "only the summary's own </details> starts a line");
+  assert.equal(body.split("\n").filter((l) => l === "</details>").length, 0, "no </details> of a file's starts a line");
+});
+
+// ---- What is this change's, and what is not ----
+
+const hunk = (file, { from = "a", at = 5 } = {}) => [`diff --git a/${file} b/${file}`, from === null ? "--- /dev/null" : `--- a/${file}`, `+++ b/${file}`, from === null ? `@@ -0,0 +1,9 @@` : `@@ -${at} +${at} @@`, ...(from === null ? Array(9).fill("+x") : ["-x", "+y"]), ""].join("\n");
+const blocked = (...messages) => ({ exitCode: 1, blocking: messages.length, findings: messages.map((message) => ({ severity: "blocking", message })), advisories: [] });
+const summaryOf = (messages, d, extra = {}, meta = {}) => renderSummary(sortFindings({ result: blocked(...messages), diff: d, files: ["app.js", "new.js", "lib.js", "package.json"], meta: { wolfproof: "v1.26.1", ...meta } }), { review: { status: "ran", posted: 0 }, ...extra });
+
+test("a finding with no line in a file the change modified is never called someone else's", () => {
+  const body = summaryOf(["workload identity: app.js: a password", "workload identity: app.js: a password", "sast: x: app.js:90."], hunk("app.js"));
+  assert.match(body, /\*\*no finding on this change's lines, and 2 blocking that may be from it\*\*/);
+  assert.match(body, /<details><summary>May be from this change: 2 blocking finding\(s\) the scanner gives no line for<\/summary>\n\n- \*\*blocking\*\* · \*\*workload identity\*\*: app\.js: a password — `app\.js` \(2 times\)\n/);
+  assert.match(body, /Not part of this pull request's changes: 1 other blocking/);
+});
+
+test("one that names no file is not either, unless it is about a kind of file the change left alone", () => {
+  const body = summaryOf(["tests: npm test failed", "check_dependencies: 2 finding(s) at or above high severity"], hunk("app.js"));
+  assert.match(body, /May be from this change: 1 blocking finding[^\n]*\n\n- \*\*blocking\*\* · \*\*tests\*\*/);
+  assert.match(body, /Not part of this pull request's changes: 1 other blocking/);
+  assert.match(summaryOf(["check_dependencies: 2 finding(s)"], hunk("package.json")), /#### On this change \(1\)\n\n- [^\n]*related: this change edits `package\.json`/);
+});
+
+test("one with no line in a file the change created is on the change", () => {
+  const body = summaryOf(["workload identity: new.js: a password"], hunk("new.js", { from: null }));
+  assert.match(body, /#### On this change \(1\)\n\n- [^\n]*`new\.js`/);
+  assert.doesNotMatch(body, /Not part of this|May be from/);
+});
+
+test("without a model's review, the other findings in the files the change touched are listed, folded", () => {
+  const messages = ["sast: x: app.js:90.", "sast: y: lib.js:3."];
+  assert.doesNotMatch(summaryOf(messages, hunk("app.js")), /app\.js:90/);
+  for (const status of ["no-key", "failed", "fork", "not-run"]) {
+    const body = summaryOf(messages, hunk("app.js"), { review: { status } });
+    assert.match(body, /<details><summary>Not on changed lines, in files this change touched: 1 finding\(s\)<\/summary>\n\n- [^\n]*`app\.js:90`/, status);
+    assert.match(body, /2 other blocking/, status);
+    assert.doesNotMatch(body, /lib\.js/, status);
+  }
+});
+
+test("a rise in the findings outside the change since an earlier review is said, on every later push", () => {
+  const one = ["sast: x: lib.js:3."];
+  const two = [...one, "sast: y: lib.js:7."];
+  const first = summaryOf(one, hunk("app.js"));
+  assert.ok(first.startsWith(`${MARKER}<!-- wolfproof-review:outside 1 v1.26.1 -->\n`));
+  assert.doesNotMatch(first, /earlier review/);
+  const second = summaryOf(two, hunk("app.js"), { previous: first });
+  assert.match(second, /There were 1 at an earlier review of this pull request\. Check whether this change, or an update of its branch, added the other 1\./);
+  assert.match(summaryOf(two, hunk("app.js"), { previous: second }), /There were 1 at/, "the next push still says so");
+  assert.doesNotMatch(summaryOf(one, hunk("app.js"), { previous: second }), /earlier review/);
+  // Another wolfproof counts differently: start again from this one.
+  const moved = summaryOf(two, hunk("app.js"), { previous: first }, { wolfproof: "v1.27.0" });
+  assert.doesNotMatch(moved, /earlier review/);
+  assert.deepEqual(baselineIn(moved), { outside: 2, wolfproof: "v1.27.0" });
+  // Some fixed, then others added: a rise from the fewest, though not from the first.
+  const four = [...two, "sast: z: lib.js:8.", "sast: w: lib.js:9."];
+  const fewer = summaryOf(one, hunk("app.js"), { previous: summaryOf(four, hunk("app.js")) });
+  assert.match(summaryOf(two, hunk("app.js"), { previous: fewer }), /There were 1 at an earlier review/);
+  // A scan that did not finish finds fewer, and does not set the number.
+  for (const cut of [{ exitCode: 3 }, { couldNotRun: ["sast: semgrep is not installed"] }]) {
+    const part = renderSummary(sortFindings({ result: { ...blocked(...one), ...cut }, diff: hunk("app.js"), files: ["app.js", "lib.js"], meta: { wolfproof: "v1.26.1" } }), { previous: summaryOf(two, hunk("app.js")) });
+    assert.deepEqual(baselineIn(part), { outside: 2, wolfproof: "v1.26.1" });
+  }
+  // A push whose scan left no result keeps the baseline.
+  const none = renderSummary(sortFindings({ result: null, diff: "", files: [], meta: { wolfproof: "v1.26.1" } }), { previous: first });
+  assert.deepEqual(baselineIn(none), { outside: 1, wolfproof: "v1.26.1" });
+  // Text further down cannot set it, nor an old summary with none.
+  assert.equal(baselineIn(`${MARKER}\n<!-- wolfproof-review:outside 0 v1.26.1 -->`), null);
 });
 
 test("comments off the diff are caught, multi-line ones included", () => {
