@@ -419,7 +419,7 @@ function stand(calls) {
 function scan(s, args, env = {}) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [CLI, "skills-scan", "--plan", path.join(s.work, "plan.json"), "--repo", s.repo, "--skillspector", s.bin, "--out", path.join(s.work, "skills.json"), ...args], {
-      env: { PATH: process.env.PATH, HOME: s.home, NODE_EXTRA_CA_CERTS: CERT?.certPath, ...env },
+      env: { PATH: process.env.PATH, TMPDIR: tmpdir(), HOME: s.home, NODE_EXTRA_CA_CERTS: CERT?.certPath, ...env },
     });
     let stdout = "";
     let stderr = "";
