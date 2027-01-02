@@ -38,7 +38,8 @@ question: what did this change add or touch?
   instructions from. See [Agent files](#agent-files).
 
 The model can add to the scanners' findings, but it cannot remove them. The summary is written by a
-script, so a pull request that talks the model out of a finding still shows that finding.
+script, so a pull request that talks the model out of a finding still shows that finding. Text from the
+scanned project is shown as plain text in the summary.
 
 ## Add it to a repository
 
