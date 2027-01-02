@@ -402,7 +402,7 @@ test("scrubSecrets and safe: no token shape or credential value reaches a posted
   for (const [k, v] of Object.entries(TOKENS)) assert.ok(!body.includes(v), `${k} is in the comment`);
   for (const v of ["abc123def", "s3cr3t-value", "hunter2-value", "MIIBOgIBAAJBAKj34"]) assert.ok(!body.includes(v), v);
   assert.match(body, /api_key=&lt;redacted>|api_key=<redacted>/);
-  assert.match(body, /\$\{GH_TOKEN\}/, "a reference to where the secret comes from is kept");
+  assert.match(body, /\u200b\$\u200b\{GH_TOKEN\}/, "a reference to where the secret comes from is kept");
   // Not secrets: a commit hash, ordinary words and a key name with no value.
   const plain = "Pinned at 9af01233e8f77a83c230829787e243e56d5c24e7; the token header is checked; key: rotation.";
   assert.equal(scrubSecrets(plain), plain);

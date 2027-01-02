@@ -18,7 +18,7 @@
 import { closeSync, copyFileSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
-import { code, onChangedLine, unquote } from "./lib.mjs";
+import { code, onChangedLine, plain, plainOutsideCode, unquote } from "./lib.mjs";
 
 // The release measured, by the commit its tag points to. The workflow checks out this commit and
 // installs from its uv.lock, so every dependency is pinned by hash.
@@ -680,35 +680,12 @@ export function validResult(r) {
 
 // Text from a report is the model's, about the pull request's files, which can quote them. Posted
 // under the reviewer's name it must not ping anyone, open HTML, or make a link or an image.
-const light = (s) => String(s).replace(/</g, "&lt;").replace(/@(?=[A-Za-z0-9-])/g, "@\u200b");
-const URL_LIKE = /\b(?:https?:\/\/|www\.)[^\s<>`]+/gi;
+export const safe = (s) => plain(scrubSecrets(s));
 /**
  * safe() on the text between code spans, which are kept as they are: a list item here is the skills
  * job's own text around file names it put in code spans, and the names are the pull request's.
  */
-export function safeOutsideCode(s) {
-  const t = String(s);
-  let out = "";
-  let last = 0;
-  for (const m of t.matchAll(/(`+)(?:(?!\1)[\s\S])*?\1(?!`)/g)) {
-    out += safe(t.slice(last, m.index)) + m[0];
-    last = m.index + m[0].length;
-  }
-  return out + safe(t.slice(last));
-}
-
-export function safe(s) {
-  const t = scrubSecrets(s);
-  let out = "";
-  let last = 0;
-  for (const m of t.matchAll(URL_LIKE)) {
-    // Punctuation after a URL ends the sentence, not the URL.
-    const url = m[0].replace(/[).,;:!?'"\]]+$/, "");
-    out += light(t.slice(last, m.index)).replace(/[[\]!]/g, "\\$&") + code(url);
-    last = m.index + url.length;
-  }
-  return out + light(t.slice(last)).replace(/[[\]!]/g, "\\$&");
-}
+export const safeOutsideCode = (s) => plainOutsideCode(s, safe);
 
 export const SKILLS_MARK = "wolfproof-review:skills";
 

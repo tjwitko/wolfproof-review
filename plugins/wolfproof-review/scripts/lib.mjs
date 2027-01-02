@@ -326,7 +326,7 @@ export function sortFindings({ result, diff, files, root = "", ignore = [], meta
 // ---- The summary comment ------------------------------------------------------------------------
 
 function firstLine(message, max = 320) {
-  const one = String(message).split("\n")[0].trim();
+  const one = String(message).split(/[\r\n]/)[0].trim();
   return one.length > max ? one.slice(0, max - 1) + "…" : one;
 }
 
@@ -351,10 +351,55 @@ function where(f, group) {
   return "";
 }
 
-function escapeMd(s) {
-  // Messages are wolfproof's text about the project, which can quote the project. Keep it from
-  // closing the <details> block or pinging anyone.
-  return String(s).replace(/</g, "&lt;").replace(/@(?=[A-Za-z0-9-])/g, "@​");
+// An address, or a run of hex digits that could be a commit's hash, with the
+// words a hyphen joins to it. Each goes in a code span.
+const ADDRESS_OR_HASH = /(?:https?|ftp):\/\/[^\s<>`]*|(?<![A-Za-z0-9])www\.[^\s<>`]*|(?<![A-Za-z0-9])(?:[a-z0-9]+-)*[0-9a-f]{7,}(?:-[0-9a-f]+)*(?:(?![A-Za-z0-9])|(?=(?:https?|ftp):\/\/))/gi;
+
+// Two code spans with nothing between them would be one run of backticks, and neither a span.
+const beside = (a, b) => (a.endsWith("`") && b.startsWith("`") ? `${a}\u200b${b}` : a + b);
+
+/** Text with no address or hash in it, with every character Markdown or GitHub reads made plain. */
+const literal = (s) =>
+  s
+    // A backslash stops what Markdown reads. `_` inside a word means nothing to it, and stays readable.
+    .replace(/[\\`*[\]!~|]|(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])/g, "\\$&")
+    .replace(/^( ?)([-+=>#]|\d{1,9}(?=[.)](?:\s|$)))/gm, (_, space, c) => (/\d/.test(c) ? `${space}${c}\\` : `${space}\\${c}`))
+    .replace(/&(?=[#A-Za-z])/g, "&amp;")
+    .replace(/</g, "&lt;")
+    // GitHub looks for these in the text as shown, where a backslash is gone: a zero-width space parts them.
+    .replace(/@|#(?=\d)|(?<![A-Za-z0-9])gh-(?=\d)|:(?=(?:100|1234|\d*[a-z_+-][a-z0-9_+-]*):)/gi, "$&\u200b")
+    // A formula starts and ends at a `$` with no such space on one of its sides.
+    .replace(/\$/g, "\u200b$$\u200b");
+
+/**
+ * Text from outside, the scanned project's or a model's, as Markdown that shows it as plain text: no
+ * link, image, mention, reference, formatting or HTML. Use code() for a name or a place.
+ */
+export function plain(s) {
+  // Space at the start of a line could make it a code block.
+  const t = String(s).replace(/\r\n?/g, "\n").replace(/^[ \t]+/, " ").replace(/\n[ \t]+/g, "\n");
+  let out = "";
+  let last = 0;
+  for (const m of t.matchAll(ADDRESS_OR_HASH)) {
+    // Punctuation after an address ends the sentence, not the address.
+    const span = m[0].replace(/[).,;:!?'"\]]+$/, "");
+    out = beside(out + literal(t.slice(last, m.index)), code(span));
+    last = m.index + span.length;
+  }
+  return out + literal(t.slice(last));
+}
+
+/** plain() on the text around code spans, for a text of ours that has names in code(). */
+export function plainOutsideCode(s, around = plain) {
+  const t = String(s);
+  let out = "";
+  let last = 0;
+  // A span as CommonMark has it: two whole runs of backticks, equally long. code() never leaves a line end in one.
+  for (const m of t.matchAll(/(?<!`)(`+)(?!`)[^\r\n]*?[^`\r\n]\1(?!`)/g)) {
+    out = beside(beside(out, around(t.slice(last, m.index))), m[0]);
+    last = m.index + m[0].length;
+  }
+  return beside(out, around(t.slice(last)));
 }
 
 /**
@@ -385,7 +430,7 @@ function unfinishedLine(c) {
   else if (c.stopped === "input-tokens") {
     what = `**The model's review did not finish.** It stopped at its input-token budget${c.maxInputTokens ? ` of ${c.maxInputTokens} tokens` : ""}${posted}, so part of this change was not reviewed.`;
   } else {
-    what = `**The model's review did not finish.** ${c.note ? `${escapeMd(firstLine(c.note, 300)).replace(/[.\s]+$/, "")}${posted}.` : `It failed${posted}.`} Part of this change may not have been reviewed.`;
+    what = `**The model's review did not finish.** ${c.note ? `${plain(firstLine(c.note, 300).replace(/[.\s]+$/, ""))}${posted}.` : `It failed${posted}.`} Part of this change may not have been reviewed.`;
   }
   const check =
     c.onUnfinished === "fail"
@@ -455,7 +500,7 @@ function comparedLines(entries) {
     const places = e.places.map((x) => (x.file ? `${x.file}${x.line ? `:${x.line}` : ""}` : null)).filter(Boolean);
     // A text that stands for several findings does not say which one a place without a line is.
     const names = !e.text || !places.length || (e.text.shared && !p.line) ? [...new Set([...(e.text ? [] : places), e.id])] : places;
-    const said = e.text ? `**${escapeMd(e.text.check)}**: ${escapeMd(firstLine(e.text.message.replace(`${e.text.check}: `, "")))}` : `**${escapeMd(e.check)}**`;
+    const said = e.text ? `**${plain(e.text.check)}**: ${plain(firstLine(e.text.message.replace(`${e.text.check}: `, "")))}` : `**${plain(e.check)}**`;
     const key = JSON.stringify([said, e.as, notes, Boolean(e.text?.shared), one ? e.id : ""]);
     if (!groups.has(key)) groups.set(key, { said, as: e.as, notes, shared: Boolean(e.text?.shared), names: [] });
     groups.get(key).names.push(...names);
@@ -477,7 +522,7 @@ function comparedLines(entries) {
  */
 export function renderSummary(sorted, { review = { status: "not-run" }, skills = "", previous = "", compared = null } = {}) {
   const m = sorted.meta || {};
-  const head = m.head ? ` \`${String(m.head).slice(0, 7)}\`` : "";
+  const head = m.head ? ` ${code(String(m.head).slice(0, 7))}` : "";
   const out = [MARKER, "### wolfproof review", ""];
   const sortedOut = (findings) => {
     const by = { change: [], unplaced: [], other: [] };
@@ -494,26 +539,26 @@ export function renderSummary(sorted, { review = { status: "not-run" }, skills =
   // First, so nobody reads a list of comments as the whole review when it is part of one.
   if (reviewOutcome(review.status) === "unfinished") out.push(unfinishedLine(review), "");
   if (!sorted.scan.ran) {
-    out.push(`wolfproof did not produce a result for${head || " this change"}, so there are no scanner findings below. ${m.scanNote || "See the scan job's log."}`);
+    out.push(`wolfproof did not produce a result for${head || " this change"}, so there are no scanner findings below. ${m.scanNote ? plainOutsideCode(m.scanNote) : "See the scan job's log."}`);
   } else {
     const s = sorted.scan;
     const incomplete = s.outcome === "incomplete" ? ", and the scan did not finish every check" : "";
     if (cmp) {
       const { added, worse, lighter } = cmp;
       out.push(
-        `wolfproof ${m.wolfproof || ""} scanned${head} and the commit it started from: **${added.length ? `${total(added)} finding(s) added by this change, ${total(blockingOf(added))} blocking` : "no finding added by this change"}` +
+        `wolfproof ${plain(m.wolfproof || "")} scanned${head} and the commit it started from: **${added.length ? `${total(added)} finding(s) added by this change, ${total(blockingOf(added))} blocking` : "no finding added by this change"}` +
           `${worse.length ? `, and ${total(worse)} that blocks now and did not before` : ""}${lighter.length ? `, and ${total(lighter)} that blocked before and does not now` : ""}${placed.change.length ? `, and ${placed.change.length} on this change that could not be compared, ${blockingIn(placed.change)} blocking` : ""}` +
           `${unplaced.length ? `, and ${unplaced.length} blocking that may be from it` : ""}**${incomplete}. This review is comment-only: no finding fails the build.`
       );
     } else out.push(
-      `wolfproof ${m.wolfproof || ""} scanned${head}: **${placed.change.length ? `${placed.change.length} finding(s) on this change, ${blockingIn(placed.change)} blocking` : "no finding on this change's lines"}${unplaced.length ? `, and ${unplaced.length} blocking that may be from it` : ""}**${incomplete}. ` +
+      `wolfproof ${plain(m.wolfproof || "")} scanned${head}: **${placed.change.length ? `${placed.change.length} finding(s) on this change, ${blockingIn(placed.change)} blocking` : "no finding on this change's lines"}${unplaced.length ? `, and ${unplaced.length} blocking that may be from it` : ""}**${incomplete}. ` +
         `This review is comment-only: no finding fails the build.`
     );
-    if (s.error) out.push("", `> wolfproof stopped early: ${escapeMd(firstLine(s.error, 300))}`);
-    if (s.couldNotRun.length) out.push("", `> Not checked on this runner: ${escapeMd(s.couldNotRun.map((c) => firstLine(c, 160)).join("; "))}`);
-    if (compared && !cmp) out.push("", `> Not compared with the commit this change started from: ${escapeMd(compared.why)}. The findings are sorted by the lines this change touches.`);
+    if (s.error) out.push("", `> wolfproof stopped early: ${plain(firstLine(s.error, 300))}`);
+    if (s.couldNotRun.length) out.push("", `> Not checked on this runner: ${plain(s.couldNotRun.map((c) => firstLine(c, 160)).join("; "))}`);
+    if (compared && !cmp) out.push("", `> Not compared with the commit this change started from: ${plain(compared.why)}. The findings are sorted by the lines this change touches.`);
     if (cmp && compared.notCompared.length) {
-      out.push("", `> Not compared with the commit this change started from: ${compared.notCompared.map((c) => `${escapeMd(c.check)} (there: ${escapeMd(c.why)})`).join("; ")}. Findings of ${compared.notCompared.length === 1 ? "this check" : "these checks"} are sorted by the lines this change touches.`);
+      out.push("", `> Not compared with the commit this change started from: ${compared.notCompared.map((c) => `${plain(c.check)} (there: ${plain(c.why)})`).join("; ")}. Findings of ${compared.notCompared.length === 1 ? "this check" : "these checks"} are sorted by the lines this change touches.`);
     }
   }
   out.push("", `The change: ${sorted.change.lines} line(s) added or modified in ${sorted.change.files} file(s).`);
@@ -526,7 +571,7 @@ export function renderSummary(sorted, { review = { status: "not-run" }, skills =
   const lines = (list, group) => {
     const seen = new Map();
     for (const f of list) {
-      const line = `- ${f.severity === "blocking" ? "**blocking**" : "advisory"} · **${escapeMd(f.check)}**: ${escapeMd(firstLine(text(f)))}${where(f, group || f.group)}`;
+      const line = `- ${f.severity === "blocking" ? "**blocking**" : "advisory"} · **${plain(f.check)}**: ${plain(firstLine(text(f)))}${where(f, group || f.group)}`;
       seen.set(line, (seen.get(line) || 0) + 1);
     }
     return [...seen].map(([line, n]) => (n > 1 ? `${line} (${n} times)` : line));
@@ -556,7 +601,7 @@ export function renderSummary(sorted, { review = { status: "not-run" }, skills =
     }
     // An exemption or an ignore entry takes findings away too, so it is said, and not as a fix.
     const gone = compared.gone.reduce((n, c) => n + c.count, 0);
-    if (gone) out.push("", `${gone} finding(s) from before this change are no longer reported (${compared.gone.map((c) => `${escapeMd(c.check)}: ${c.count}`).join(", ")}).`);
+    if (gone) out.push("", `${gone} finding(s) from before this change are no longer reported (${compared.gone.map((c) => `${plain(c.check)}: ${c.count}`).join(", ")}).`);
   } else if (outside) {
     out.push(
       "",
@@ -578,7 +623,7 @@ export function renderSummary(sorted, { review = { status: "not-run" }, skills =
   }
 
   const c = review;
-  out.push("", c.model ? `#### Review by \`${escapeMd(c.model)}\`` : "#### The model's review", "");
+  out.push("", c.model ? `#### Review by ${code(c.model)}` : "#### The model's review", "");
   if (c.status === "ran") {
     out.push(`${c.posted ?? 0} inline comment(s) on changed lines.`);
   } else if (c.status === "no-key") {
@@ -592,14 +637,14 @@ export function renderSummary(sorted, { review = { status: "not-run" }, skills =
     );
     if (c.posted) out.push("", `It posted ${c.posted} inline comment(s) before it stopped.`);
   } else if (c.status === "failed") {
-    out.push(`The review failed${c.note ? `: ${escapeMd(firstLine(c.note, 300))}` : ""}. See the review job's log.`);
+    out.push(`The review failed${c.note ? `: ${plain(firstLine(c.note, 300).replace(/[.\s]+$/, ""))}` : ""}. See the review job's log.`);
     if (c.posted) out.push("", `It posted ${c.posted} inline comment(s) before it stopped.`);
   } else out.push("Not run.");
   if (c.offDiff?.length) {
     out.push("", `⚠️ ${c.offDiff.length} comment(s) landed on lines this change did not modify: ${c.offDiff.map((o) => code(`${o.path}:${o.line}`)).join(", ")}. Please report this to wolfproof-review.`);
   }
   if (skills) out.push(skills);
-  out.push("", `<sub>[wolfproof-review](https://github.com/tjwitko/wolfproof-review) ${m.reviewVersion || ""} · rules from wolfproof's checks.md</sub>`);
+  out.push("", `<sub>[wolfproof-review](https://github.com/tjwitko/wolfproof-review) ${plain(m.reviewVersion || "")} · rules from wolfproof's checks.md</sub>`);
 
   // A scan that did not finish finds fewer, so it never sets the number.
   const finished = sorted.scan.ran && sorted.scan.outcome !== "incomplete" && !sorted.scan.couldNotRun.length;
@@ -608,7 +653,8 @@ export function renderSummary(sorted, { review = { status: "not-run" }, skills =
   if (baselineIn(opening)) out[0] = opening;
 
   let body = out.join("\n");
-  if (body.length > SUMMARY_LIMIT) body = body.slice(0, SUMMARY_LIMIT) + "\n\n…(cut to fit GitHub's comment limit; the full list is in the job summary)\n";
+  // Cut between lines: half a code span is not one.
+  if (body.length > SUMMARY_LIMIT) body = body.slice(0, body.lastIndexOf("\n", SUMMARY_LIMIT)) + "\n\n…(cut to fit GitHub's comment limit; the full list is in the job summary)\n";
   return body;
 }
 
