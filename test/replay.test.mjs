@@ -80,7 +80,6 @@ async function replay(s, argv, o = {}) {
   return { code, text: lines.join("\n"), lines, record: existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : null };
 }
 
-const leftovers = () => readdirSync(tmpdir()).filter((f) => f.startsWith("wolfproof-replay-")).sort();
 const filesUnder = (dir) => readdirSync(dir, { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => path.join(e.parentPath ?? e.path, e.name));
 
 test("a paid run keeps the comments here, with the tokens the provider reported", async (t) => {
@@ -284,13 +283,18 @@ test("the project's clone is as it was, and nothing is left in the temporary fol
   const state = () => [s.git("for-each-ref"), s.git("status", "--porcelain"), s.git("worktree", "list"), s.git("count-objects", "-v"), readFileSync(path.join(s.repo, ".git", "config"), "utf8"), lstatSync(path.join(s.repo, ".git", "index")).size];
   s.git("status");
   rmSync(path.join(s.dir, "hook-ran"), { force: true });
-  const [before, folders] = [state(), leftovers()];
+  const before = state();
   rmSync(path.join(s.dir, "hook-ran"), { force: true });
+  // A temporary folder of this test's own: another run on this machine keeps its folders in the shared one.
+  const [tmp, shared] = [path.join(s.dir, "tmp"), process.env.TMPDIR];
+  mkdirSync(tmp);
+  t.after(() => (shared === undefined ? delete process.env.TMPDIR : (process.env.TMPDIR = shared)));
+  process.env.TMPDIR = tmp;
   const r = await replay(s, args(s));
   assert.equal(r.code, 0, r.text);
   assert.ok(!existsSync(path.join(s.dir, "hook-ran")), "the clone's hooks do not run");
   assert.deepEqual(state(), before);
-  assert.deepEqual(leftovers(), folders);
+  assert.deepEqual(readdirSync(tmp), []);
 });
 
 // What a clone's own .git folder can say: a command for a file's content on its way to disk, one for its text in a
