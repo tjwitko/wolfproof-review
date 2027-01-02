@@ -10,7 +10,7 @@
     {
       "name": "wolfproof-review",
       "source": "./plugins/wolfproof-review",
-      "description": "Reviews a change against wolfproof's rules, commenting only on the lines it changed.",
+      "description": "Reviews a change against wolfproof's rules, commenting only on the lines it changed. The summary lists what is on the change and counts the rest.",
       "category": "security"
     }
   ]
