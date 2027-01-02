@@ -123,7 +123,7 @@ export function pinEdits(files, next) {
   const R = esc(reviewPrev);
   let workflow = files.workflow;
   const usesRe = new RegExp(`(uses: tjwitko/wolfproof(?:/[^@\\s]*)?@)${P}(?![0-9])`, "g");
-  if (count(workflow, usesRe) !== 2) problems.push(`review.yml has ${count(workflow, usesRe)} tjwitko/wolfproof uses: lines at ${prev}, not 2`);
+  if (count(workflow, usesRe) !== 4) problems.push(`review.yml has ${count(workflow, usesRe)} tjwitko/wolfproof uses: lines at ${prev}, not 4`);
   workflow = workflow
     .replace(usesRe, `$1${next}`)
     .replace(new RegExp(`^( {2}WOLFPROOF_VERSION: )${P}$`, "m"), `$1${next}`)

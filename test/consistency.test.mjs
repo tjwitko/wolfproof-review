@@ -15,8 +15,8 @@ test("the workflow's wolfproof version matches its uses: pins and the rulebook c
   const wolfproof = envValue("WOLFPROOF_VERSION");
   assert.match(wolfproof, /^v\d+\.\d+\.\d+$/);
   const pins = [...workflow.matchAll(/uses: tjwitko\/wolfproof(?:\/[^@\s]*)?@(\S+)/g)].map((m) => m[1]);
-  assert.equal(pins.length, 2);
-  assert.deepEqual(pins, [wolfproof, wolfproof]);
+  // The scanners and the scan, at the head and at the base.
+  assert.deepEqual(pins, Array(4).fill(wolfproof));
   assert.equal(JSON.parse(read("plugins/wolfproof-review/rulebook/SOURCE.json")).tag, wolfproof);
   // The commit the tag points to, which --setup installs and CI checks the tag still points to.
   assert.match(JSON.parse(read("plugins/wolfproof-review/rulebook/SOURCE.json")).commit, /^[0-9a-f]{40}$/);
@@ -137,7 +137,7 @@ test("the skills job: a read-only token, the key in its scan step only, SkillSpe
   }
   // The review job posts, after the check of where the model's own comments landed.
   const review = workflow.slice(workflow.indexOf("\n  review:\n"));
-  assert.match(review, /\n    needs: \[scan, skills\]\n/);
+  assert.match(review, /\n    needs: \[scan, scan-base, skills\]\n/);
   assert.ok(review.indexOf("- name: Post the agent-file findings") > review.indexOf("- name: Check where the comments landed"));
   assert.ok(review.indexOf("- name: Keep only the agent-file result") > review.indexOf("- name: Download the agent-file check"));
   // With no agent files changed there is no artifact: the download is skipped, not failed.
@@ -230,36 +230,45 @@ test("the review job computes the diff from the pull request's commits, and ever
   assert.doesNotMatch(step("Review"), /wolfproof-review-git/, "the model's tools never get the history");
 });
 
-test("the agent-file result is the one the skills job handed over, by artifact ID and SHA-256", () => {
+for (const [what, c] of Object.entries({
+  "the agent-file result": {
+    job: "skills", until: "review", needs: "skills", dir: ".wolfproof-review-skills", file: "skills.json", warning: "The agent-file result is not the one the skills job handed over",
+    download: "Download the agent-file check", keep: "Keep only the agent-file result", made: "wolfproof-skills/skills.json",
+  },
+  "the base's scan": {
+    job: "scan-base", until: "skills", needs: "scan-base", dir: ".wolfproof-review-base", file: "base-result.json", warning: "The base's scan is not the one the scan-base job handed over",
+    download: "Download the base's scan", keep: "Keep only the base's result", made: "wolfproof.json",
+  },
+})) test(`${what} is the one its job handed over, by artifact ID and SHA-256`, () => {
   const stepOf = (job, name) => {
     const step = job.split(/\n      - name: /).find((st) => st.startsWith(`${name}\n`));
     assert.ok(step, name);
     return step;
   };
   const script = (step) => /\n        run: \|\n((?: {10}.*(?:\n|$)|\n)+)/.exec(step)[1].replace(/^ {10}/gm, "");
-  const skills = workflow.slice(workflow.indexOf("\n  skills:\n"), workflow.indexOf("\n  review:\n"));
+  const from = workflow.slice(workflow.indexOf(`\n  ${c.job}:\n`), workflow.indexOf(`\n  ${c.until}:\n`));
   const review = workflow.slice(workflow.indexOf("\n  review:\n"));
-  assert.match(skills, /\n      artifact: \$\{\{ steps\.handed\.outputs\.artifact-id \}\}\n      sha256: \$\{\{ steps\.digest\.outputs\.sha256 \}\}\n/);
-  assert.match(stepOf(skills, "Hand the result to the review job"), /\n        id: handed\n/);
-  const download = stepOf(review, "Download the agent-file check");
+  assert.match(from, /\n      artifact: \$\{\{ steps\.handed\.outputs\.artifact-id \}\}\n      sha256: \$\{\{ steps\.digest\.outputs\.sha256 \}\}\n/);
+  assert.match(stepOf(from, "Hand the result to the review job"), /\n        id: handed\n/);
+  const download = stepOf(review, c.download);
   // Without an ID the action would fetch every artifact of the run, so then it does not start.
-  assert.match(download, /\n        if: needs\.skills\.outputs\.artifact != ''\n/);
-  assert.match(download, /\n          artifact-ids: \$\{\{ needs\.skills\.outputs\.artifact \}\}\n/);
+  assert.ok(download.includes(`\n        if: needs.${c.needs}.outputs.artifact != ''\n`));
+  assert.ok(download.includes(`\n          artifact-ids: \${{ needs.${c.needs}.outputs.artifact }}\n          path: ${c.dir}\n`));
   assert.doesNotMatch(download, /\n          (name|pattern):/);
-  const keep = stepOf(review, "Keep only the agent-file result");
-  assert.match(keep, /\n          SHA256: \$\{\{ needs\.skills\.outputs\.sha256 \}\}\n/);
+  const keep = stepOf(review, c.keep);
+  assert.ok(keep.includes(`\n          SHA256: \${{ needs.${c.needs}.outputs.sha256 }}\n`));
 
   // The two steps themselves, one after the other.
-  const dir = mkdtempSync(path.join(tmpdir(), "agent-file-result-"));
+  const dir = mkdtempSync(path.join(tmpdir(), "handed-over-"));
   try {
     const sh = (text, env) => execFileSync("bash", ["-e", "-c", text], { cwd: dir, encoding: "utf8", env: { PATH: process.env.PATH, RUNNER_TEMP: dir, ...env } });
-    const result = path.join(dir, "wolfproof-skills", "skills.json");
-    mkdirSync(path.dirname(result));
+    const result = path.join(dir, c.made);
+    mkdirSync(path.dirname(result), { recursive: true });
     writeFileSync(result, '{"status":"ran"}\n');
     writeFileSync(path.join(dir, "output"), "");
-    sh(script(stepOf(skills, "Note the result's SHA-256")), { GITHUB_OUTPUT: path.join(dir, "output") });
+    sh(script(stepOf(from, "Note the result's SHA-256")), { GITHUB_OUTPUT: path.join(dir, "output"), RESULT: result });
     const sha = /^sha256=([0-9a-f]{64})\n$/.exec(readFileSync(path.join(dir, "output"), "utf8"))[1];
-    const got = path.join(dir, ".wolfproof-review-skills", "skills.json");
+    const got = path.join(dir, c.dir, c.file);
     const arrive = (text, env) => {
       rmSync(path.dirname(got), { recursive: true, force: true });
       if (text !== null) {
@@ -270,15 +279,43 @@ test("the agent-file result is the one the skills job handed over, by artifact I
       const out = sh(script(keep), env);
       return { out, kept: readdirSync(path.dirname(got)) };
     };
-    assert.deepEqual(arrive('{"status":"ran"}\n', { SHA256: sha }).kept, ["skills.json"]);
+    assert.deepEqual(arrive('{"status":"ran"}\n', { SHA256: sha }).kept, [c.file]);
     for (const [text, env] of [['{"status":"run"}\n', { SHA256: sha }], ['{"status":"ran"}\n', { SHA256: "" }]]) {
       const r = arrive(text, env);
       assert.deepEqual(r.kept, []);
-      assert.match(r.out, /^::warning::The agent-file result is not the one the skills job handed over/m);
+      assert.ok(r.out.startsWith(`::warning::${c.warning}`), r.out);
     }
     const none = arrive(null, { SHA256: "" });
     assert.deepEqual([none.kept, /::warning::/.test(none.out)], [[], false]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("the base is scanned only when asked for, as the head is, by a job that runs nothing of the pull request", () => {
+  const job = (name, next) => workflow.slice(workflow.indexOf(`\n  ${name}:\n`), workflow.indexOf(`\n  ${next}:\n`));
+  const base = job("scan-base", "skills");
+  const head = job("scan", "scan-base");
+  const review = workflow.slice(workflow.indexOf("\n  review:\n"));
+  const step = (text, name) => text.split(/\n      - name: /).find((s) => s.startsWith(`${name}\n`));
+  assert.match(workflow, /\n      compare-with-base:\n\s+description: [^\n]+\n\s+type: boolean\n\s+default: false\n/);
+  assert.match(base, /\n    if: github\.event_name == 'pull_request' && inputs\.compare-with-base\n/);
+  assert.match(base, /\n    permissions:\n      contents: read\n    steps:/);
+  assert.doesNotMatch(base, /secrets\.|github\.token|GITHUB_TOKEN|cache/);
+  // The pull request's files are only there until the merge base is known, and never where wolfproof runs.
+  assert.match(step(base, "Check out the pull request's history, to find where it started"), /ref: \$\{\{ github\.event\.pull_request\.head\.sha \}\}\n\s+path: history\n/);
+  assert.match(step(base, "Find the commit the pull request started from"), /merge-base "\$BASE_SHA" "\$HEAD_SHA"\)\n\s+rm -rf history\n/);
+  assert.match(step(base, "Check out that commit"), /ref: \$\{\{ steps\.base\.outputs\.sha \}\}\n\s+fetch-depth: 0\n/);
+  assert.equal((base.match(/uses: actions\/checkout@/g) || []).length, (base.match(/persist-credentials: false/g) || []).length);
+  // The same wolfproof and the same scanners, with the same settings: none.
+  const uses = (text) => text.match(/uses: tjwitko\/wolfproof[^\n]*(?:\n {8}with:[\s\S]*?(?=\n\n))?/g);
+  assert.deepEqual(uses(base), uses(head));
+  assert.equal(uses(base).length, 2);
+  // The comparison stays out of the folder the model reads, and is only made when asked for.
+  const sort = step(review, "Sort the findings by what the pull request touched");
+  assert.match(sort, /COMPARE: \$\{\{ inputs\.compare-with-base \}\}/);
+  assert.match(sort, /if \[ "\$COMPARE" = true \]; then\n\s+args\+=\(--added \.wolfproof-review-base\/added\.json\)\n\s+\[ -f \.wolfproof-review-base\/base-result\.json \] && args\+=\(--base-result \.wolfproof-review-base\/base-result\.json\)\n\s+fi/);
+  assert.match(step(review, "Post the summary"), /\[ -f \.wolfproof-review-base\/added\.json \] && args\+=\(--added \.wolfproof-review-base\/added\.json\)/);
+  assert.doesNotMatch(step(review, "Review"), /wolfproof-review-base/);
+  assert.match(read("README.md"), /\| `compare-with-base` \| `false` \|/);
 });

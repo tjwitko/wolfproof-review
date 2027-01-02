@@ -2,6 +2,7 @@
 // wolfproof-review's command line, used by the GitHub workflow and the local /wolfproof-review command.
 //
 //   review.mjs sort     --result F --diff F --files F --out F [--root DIR] [--ignore GLOBS] [--meta F]
+//                       [--added F [--base-result F]]
 //   review.mjs prompt   --agent F --sorted F --diff F --code-dir D --rulebook F --max-comments N
 //                       [--existing F] [--mode ci|local] (--out F | --github-output NAME)
 //   review.mjs existing --out F                          (GITHUB_TOKEN, GITHUB_REPOSITORY, PR_NUMBER)
@@ -10,6 +11,7 @@
 //                                                    (REVIEW_API_KEY, and the same variables as existing)
 //   review.mjs check    --diff F --since ISO --out F     (the same variables)
 //   review.mjs summary  --sorted F [--status STATUS] [--run F] [--check F] [--note TEXT] [--on-unfinished warn|fail] [--post]
+//                       [--added F]
 //                       [--skills-plan F [--skills F] [--skills-posted F] [--skills-status STATUS]]
 //   review.mjs skills-plan --diff F --files F --out F [--ignore GLOBS]
 //   review.mjs skills-scan --plan F --out F (--status no-key|fork|provider | --repo D --skillspector BIN
@@ -33,6 +35,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { sortFindings, auditFindings, renderSummary, buildPrompt, buildAuditPrompt, offDiff, parseDiff, changedFromPatches, diffDisagreement, localDirName, STAMP, wolfproofCommand, reviewOutcome, finalStatus, setupRoot, scanTimeout, scanNote, ownRepository, heldNote, ignoredBy } from "./lib.mjs";
+import { compare } from "./added.mjs";
 import { SKILLSPECTOR, SKILLS_MEASURED, planUnits, changedPaths, stageUnit, readReport, headIn, inlineFindings, commentBody, fingerprint, renderSkills, validResult } from "./skills.mjs";
 import { installWolfproof, installedTags, missingTools } from "./setup.mjs";
 import { botReviewComments, postInlineComment, pullFiles, findSummary, upsertSummary } from "./github.mjs";
@@ -80,17 +83,33 @@ const pathLines = (s) => String(s).split(String(s).includes("\0") ? "\0" : "\n")
 
 function sort(o) {
   need(o, "diff", "files", "out");
+  const result = o.result ? readJson(o.result) : null;
+  const diff = readText(o.diff);
+  const ignore = typeof o.ignore === "string" ? lines(o.ignore.replace(/,/g, "\n")) : [];
   const sorted = sortFindings({
-    result: o.result ? readJson(o.result) : null,
-    diff: readText(o.diff),
+    result,
+    diff,
     files: pathLines(readText(o.files)),
     root: o.root || "",
-    ignore: typeof o.ignore === "string" ? lines(o.ignore.replace(/,/g, "\n")) : [],
+    ignore,
     meta: o.meta ? readJson(o.meta) || {} : {},
   });
   writeFileSync(o.out, JSON.stringify(sorted, null, 2));
   const c = sorted.counts;
   console.log(`sorted: ${c["changed-line"]} on changed lines, ${c["changed-file"]} in changed files, ${c.elsewhere} elsewhere${c.ignored ? `, ${c.ignored} ignored` : ""}`);
+  if (typeof o.added !== "string") return;
+  // In a file of its own: sorted.json is what the model reads, and it stays what it is without a comparison.
+  let compared;
+  try {
+    const base = typeof o["base-result"] === "string" ? readJson(o["base-result"]) : null;
+    compared = compare({ head: result, base, diff, sorted, ignore });
+  } catch (err) {
+    console.error(`wolfproof-review: the comparison with the base failed (${logSafe(err.message)})`);
+    compared = { status: "not-compared", why: "the comparison failed" };
+  }
+  writeFileSync(o.added, JSON.stringify(compared, null, 2));
+  const n = (state) => (compared.entries || []).filter((e) => e.state === state).reduce((k, e) => k + e.count, 0);
+  console.log(compared.status === "compared" ? `compared with the base: ${n("added")} added, ${n("worse")} blocking now, ${n("lighter")} not blocking any more, ${n("before")} there before, ${n("unknown")} not compared` : `not compared with the base: ${logSafe(compared.why)}`);
 }
 
 function prompt(o) {
@@ -264,7 +283,7 @@ async function summary(o) {
   let previous = "";
   // Only for the comparison with an earlier review. Without it the summary says nothing of one.
   if (o.post) previous = await findSummary().then((c) => c?.body || "", () => "");
-  const body = renderSummary(sorted, { review: shown, skills: skillsSection(o), previous });
+  const body = renderSummary(sorted, { review: shown, skills: skillsSection(o), previous, compared: typeof o.added === "string" ? readJson(o.added) : null });
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, body.replace(/^<!--.*-->\n/, "") + "\n");
   else process.stdout.write(body + "\n");
   if (o.post) {

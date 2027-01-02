@@ -17,6 +17,7 @@ jobs:
     with:
       review-ref: ${{ github.event.pull_request.head.sha }}
       paths-ignore: test/fixtures
+      compare-with-base: true
       # A review of the reviewer that did not finish is not a review: the check says so in red.
       on-unfinished: fail
     secrets:

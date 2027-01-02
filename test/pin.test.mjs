@@ -25,7 +25,7 @@ test("a pin moves every wolfproof reference and the reviewer's own version one p
   const { workflow, readme, plugin } = plan.out;
   assert.equal(env(workflow, "WOLFPROOF_VERSION"), "v9.8.7");
   assert.equal(env(workflow, "REVIEW_VERSION"), plan.reviewNext);
-  assert.deepEqual([...workflow.matchAll(/uses: tjwitko\/wolfproof(?:\/[^@\s]*)?@(\S+)/g)].map((m) => m[1]), ["v9.8.7", "v9.8.7"]);
+  assert.deepEqual([...workflow.matchAll(/uses: tjwitko\/wolfproof(?:\/[^@\s]*)?@(\S+)/g)].map((m) => m[1]), ["v9.8.7", "v9.8.7", "v9.8.7", "v9.8.7"]);
   assert.equal(JSON.parse(plugin).version, plan.reviewNext.slice(1));
   assert.ok(readme.includes("github:tjwitko/wolfproof#v9.8.7"));
   assert.ok(readme.includes(`review.yml@${plan.reviewNext}`));
@@ -41,7 +41,7 @@ test("a pin stops when the files are not in the shape it expects", () => {
   const f = files();
   const prev = env(f.workflow, "WOLFPROOF_VERSION");
   const oneLine = { ...f, workflow: f.workflow.replace(`uses: tjwitko/wolfproof@${prev}`, "uses: tjwitko/wolfproof@main") };
-  assert.match(pinEdits(oneLine, "v9.8.7").problems.join("\n"), /1 tjwitko\/wolfproof uses: lines at .*, not 2/);
+  assert.match(pinEdits(oneLine, "v9.8.7").problems.join("\n"), /3 tjwitko\/wolfproof uses: lines at .*, not 4/);
   const noInstall = { ...f, readme: f.readme.replaceAll(`#${prev}`, "#main").replaceAll(`--branch ${prev}`, "--branch main") };
   assert.match(pinEdits(noInstall, "v9.8.7").problems.join("\n"), /README\.md has no wolfproof install line/);
   assert.match(pinEdits(f, "latest").problems.join("\n"), /latest is not a version/);

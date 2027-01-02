@@ -188,6 +188,8 @@ file and line, and a project can snapshot its existing findings, `review.mjs sor
 of reading messages. Then, and not before, the opt-in `fail-on: new-blocking`: fail only on a blocking
 finding that is not in the snapshot. In factory mode #36 refuses snapshot entries a change added
 itself, and the reviewer relies on that.
+Done of this: with `compare-with-base: true` the summary lists what a pull request adds, by comparing the IDs in
+two scans, of the head and of the merge base, rather than with a snapshot. Off by default until it is measured.
 *Exit:* the ID-stability count from #36 is zero on both repositories.
 
 **Phase 4: published.** README, a `v1` tag, the plugin in the marketplace file. Announced to other
@@ -236,7 +238,7 @@ Each case runs three times. Results vary between runs of the same model, so one 
 ## Phase 1 as built
 
 - No `fail-on` input yet (phase 3). Inputs: `provider`, `model`, `base-url`, `max-comments`,
-  `max-input-tokens`, `on-unfinished`, `paths-ignore`, and `review-ref` for this repository's own
+  `max-input-tokens`, `on-unfinished`, `paths-ignore`, `compare-with-base`, and `review-ref` for this repository's own
   self-review.
 - A review that was due and did not finish (a budget, turn or time limit, a cut-off reply, an API
   error, or a scan that left nothing) opens the summary with a line that says so. `on-unfinished:
