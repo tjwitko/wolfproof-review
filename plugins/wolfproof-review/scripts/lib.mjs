@@ -362,12 +362,14 @@ const beside = (a, b) => (a.endsWith("`") && b.startsWith("`") ? `${a}\u200b${b}
 const literal = (s) =>
   s
     // A backslash stops what Markdown reads. `_` inside a word means nothing to it, and stays readable.
-    .replace(/[\\`*[\]!~|$]|(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])/g, "\\$&")
+    .replace(/[\\`*[\]!~|]|(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])/g, "\\$&")
     .replace(/^( ?)([-+=>#]|\d{1,9}(?=[.)](?:\s|$)))/gm, (_, space, c) => (/\d/.test(c) ? `${space}${c}\\` : `${space}\\${c}`))
     .replace(/&(?=[#A-Za-z])/g, "&amp;")
     .replace(/</g, "&lt;")
     // GitHub looks for these in the text as shown, where a backslash is gone: a zero-width space parts them.
-    .replace(/@|#(?=\d)|(?<![A-Za-z0-9])gh-(?=\d)|:(?=(?:100|1234|\d*[a-z_+-][a-z0-9_+-]*):)/gi, "$&\u200b");
+    .replace(/@|#(?=\d)|(?<![A-Za-z0-9])gh-(?=\d)|:(?=(?:100|1234|\d*[a-z_+-][a-z0-9_+-]*):)/gi, "$&\u200b")
+    // A formula starts and ends at a `$` with no such space on one of its sides.
+    .replace(/\$/g, "\u200b$$\u200b");
 
 /**
  * Text from outside, the scanned project's or a model's, as Markdown that shows it as plain text: no
@@ -635,7 +637,7 @@ export function renderSummary(sorted, { review = { status: "not-run" }, skills =
     );
     if (c.posted) out.push("", `It posted ${c.posted} inline comment(s) before it stopped.`);
   } else if (c.status === "failed") {
-    out.push(`The review failed${c.note ? `: ${plain(firstLine(c.note, 300))}` : ""}. See the review job's log.`);
+    out.push(`The review failed${c.note ? `: ${plain(firstLine(c.note, 300).replace(/[.\s]+$/, ""))}` : ""}. See the review job's log.`);
     if (c.posted) out.push("", `It posted ${c.posted} inline comment(s) before it stopped.`);
   } else out.push("Not run.");
   if (c.offDiff?.length) {

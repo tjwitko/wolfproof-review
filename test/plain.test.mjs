@@ -39,11 +39,12 @@ function live(md) {
   const shown = entities(parts.map((p) => (p.kind === "code" ? "\u0001" : p.text)).join(""));
   const found = [];
   const look = (text, name, re) => re.test(text) && found.push(name);
-  look(markdown, "syntax", /[\\`*[\]!~|$<]|(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])/);
+  look(markdown, "syntax", /[\\`*[\]!~|<]|(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])/);
   look(markdown, "start of a line", /^ {0,3}(?:[-+=>#]|\d{1,9}[.)](?:\s|$))|^(?: {4}|\t)/m);
   look(markdown, "address", /(?:https?|ftp):\/\/|(?<![A-Za-z0-9])www\./i);
   look(markdown, "entity", /&(?!(?:amp|lt);)[#A-Za-z]/);
   look(shown, "mention or e-mail address", /@[A-Za-z0-9]/);
+  look(shown, "formula", /(?<!\u200b)\$|\$(?!\u200b)/);
   look(shown, "reference", /#\d|(?<![A-Za-z0-9])gh-\d/i);
   look(shown, "commit", /(?<![A-Za-z0-9])[0-9a-f]{7,}(?![A-Za-z0-9])/i);
   look(shown, "emoji", /:(?:100|[a-z][a-z_]*|\+1):/i);
@@ -108,7 +109,9 @@ test("the summary shows the scanned project's text as plain text, in each place 
       "the review's error": renderSummary(sorted, { review: { status: "failed", note: `at ${text.trim()}` } }),
     };
     for (const [place, body] of Object.entries(places)) {
-      const line = body.split("\n").find((l) => l.includes("at ") && l.includes(plain(`at ${text.trim()}`).slice(0, -1)));
+      // The review's error is followed by a full stop of the summary's own.
+      const printed = place === "the review's error" ? text.trim().replace(/[.\s]+$/, "") : text.trim();
+      const line = body.split("\n").find((l) => l.includes(plain(`at ${printed}`)));
       assert.ok(line, `${place}: ${JSON.stringify(shown)} is not in\n${body}`);
     }
   }
@@ -144,6 +147,11 @@ test("the summary's own facts are plain too: the versions, the commit, the model
   assert.match(odd, /^#### Review by `` `@d ``$/m);
   const none = renderSummary(sorted(false, { scanNote: "No result for `a@b` from @e." }));
   assert.ok(none.includes("No result for `a@b` from @\u200be."), none);
+});
+
+test("an error that ends in a full stop is followed by one, not two", () => {
+  const body = renderSummary({ findings: [], counts: {}, change: { lines: 1, files: 1 }, scan: { ran: true, couldNotRun: [] }, meta: {} }, { review: { status: "failed", note: "no model here." } });
+  assert.match(body, /^The review failed: no model here\. See the review job's log\.$/m);
 });
 
 test("a message is cut at its first line, whichever character ends it", () => {
