@@ -83,17 +83,31 @@ function readOptions(argv, env) {
   if (!PROVIDERS[o.provider]) throw new Usage(`--provider is ${Object.keys(PROVIDERS).join(" or ")}`);
   if (o.provider !== "anthropic" && !o.model) throw new Usage(`the ${o.provider} provider needs --model`);
   let providerOrigin = PROVIDERS[o.provider];
+  let unsaid = [];
   if (o["base-url"]) {
     const u = URL.canParse(o["base-url"]) ? new URL(o["base-url"]) : null;
     if (u?.protocol !== "https:" || u.username || u.password) throw new Usage("--base-url is an https:// URL without a user name or password");
+    // The reviewer puts its own path behind the address, so neither of these could work.
+    if (/[?#]/.test(o["base-url"])) throw new Usage("--base-url is an address without a query (?) or a fragment (#)");
     providerOrigin = u.origin;
+    // A gateway may take a token in the path, and repeat the path in an error. The model's or the provider's name
+    // in the path is no token, and an error about it stays readable.
+    unsaid = u.pathname.split("/").filter((part) => part.length >= 8).flatMap((part) => [part, decoded(part)]).filter((part) => part !== o.model && part !== o.provider);
   }
   const maxComments = whole(o, "max-comments", 50);
   const maxInputTokens = whole(o, "max-input-tokens", 9999999999);
   const times = whole(o, "times", 5);
   if (times > 1 && !o.pay) throw new Usage("--times goes with --pay: without it no model is called");
   if (o.pay && !env.REVIEW_API_KEY) throw new Usage("--pay needs the provider's key in REVIEW_API_KEY");
-  return { ...o, providerOrigin, maxComments, maxInputTokens, times };
+  return { ...o, providerOrigin, unsaid, maxComments, maxInputTokens, times };
+}
+
+function decoded(part) {
+  try {
+    return decodeURIComponent(part);
+  } catch {
+    return part;
+  }
 }
 
 function json(file, what, ok) {
@@ -400,7 +414,8 @@ export async function main(argv, { env = process.env, preload = [], limitMs = LI
       existing: existing.length,
       pathsIgnore: o["paths-ignore"],
       provider: o.provider,
-      providerAddress: o["base-url"] || o.providerOrigin,
+      // Without the path of a --base-url: the record is kept, and a path can hold a token.
+      providerAddress: o.providerOrigin,
       modelAsked: o.model || "the version's default",
       limits: { maxComments: o.maxComments, maxInputTokens: o.maxInputTokens, minutes: limitMs / 60000 },
       // By the name each file has in input/, so a file added there has its hash here too.
@@ -425,6 +440,7 @@ export async function main(argv, { env = process.env, preload = [], limitMs = LI
     // Said for every project: whether a remote is private cannot be told from a clone.
     log(`The change, and every file of ${path.resolve(o.repo)} the model asks for, go to ${o.provider} at ${o.providerOrigin}.`);
     log(`${o.times} run(s), each with at most ${o.maxInputTokens} input tokens, so ${o.times * o.maxInputTokens} at most.`);
+    const hide = (text) => o.unsaid.reduce((t, part) => t.split(part).join("[path]"), text.split(env.REVIEW_API_KEY).join("[key]"));
     for (let n = 1; n <= o.times; n++) {
       if (signal) throw new Stopped();
       const dir = path.join(out, `run-${n}`);
@@ -447,10 +463,13 @@ export async function main(argv, { env = process.env, preload = [], limitMs = LI
         { requests, key: env.REVIEW_API_KEY, limit: limitMs }
       );
       recorder.into = null;
-      writeFileSync(path.join(dir, "log.txt"), r.log.split(env.REVIEW_API_KEY).join("[key]"));
+      writeFileSync(path.join(dir, "log.txt"), hide(r.log));
       let own = null;
       try {
         own = JSON.parse(readFileSync(at(IN, "run.json"), "utf8"));
+        // The one field with a provider's words in it. The summary is made from this file.
+        if (typeof own.error === "string") own.error = hide(own.error);
+        writeFileSync(at(IN, "run.json"), JSON.stringify(own, null, 2));
       } catch {
         /* stopped before it wrote one */
       }
