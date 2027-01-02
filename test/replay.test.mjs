@@ -170,8 +170,8 @@ for (const [where, model, said, kept] of IN_AN_ERROR) {
     const r = await replay(s, args(s, "--pay", "--model", model, "--base-url", `https://gateway.example/${where}`), { preload: [standIn(s, no)] });
     const file = (name) => readFileSync(path.join(s.out, "run-1", name), "utf8");
     for (const text of [r.record.runs[0].why, JSON.parse(file("run.json")).error, file("log.txt"), r.text]) assert.ok(text.includes(`it said: ${kept}.`), text);
-    // The summary may put a \\ before a sign of Markdown's.
-    assert.ok(file("summary.md").replaceAll("\\", "").includes(`it said: ${kept}.`), file("summary.md"));
+    // The summary writes it as Markdown that shows it as plain text.
+    assert.ok(file("summary.md").replace(/[\\`]/g, "").replaceAll("&amp;", "&").includes(`it said: ${kept}.`), file("summary.md"));
   });
 }
 

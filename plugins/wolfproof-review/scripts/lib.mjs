@@ -351,8 +351,9 @@ function where(f, group) {
   return "";
 }
 
-// An address, or a run of hex digits that could be a commit's hash. Each goes in a code span.
-const ADDRESS_OR_HASH = /(?:https?|ftp):\/\/[^\s<>`]*|(?<![A-Za-z0-9])www\.[^\s<>`]*|(?<![A-Za-z0-9])[0-9a-f]{7,}(?:-[0-9a-f]+)*(?:(?![A-Za-z0-9])|(?=(?:https?|ftp):\/\/))/gi;
+// An address, or a run of hex digits that could be a commit's hash, with the
+// words a hyphen joins to it. Each goes in a code span.
+const ADDRESS_OR_HASH = /(?:https?|ftp):\/\/[^\s<>`]*|(?<![A-Za-z0-9])www\.[^\s<>`]*|(?<![A-Za-z0-9])(?:[a-z0-9]+-)*[0-9a-f]{7,}(?:-[0-9a-f]+)*(?:(?![A-Za-z0-9])|(?=(?:https?|ftp):\/\/))/gi;
 
 // Two code spans with nothing between them would be one run of backticks, and neither a span.
 const beside = (a, b) => (a.endsWith("`") && b.startsWith("`") ? `${a}\u200b${b}` : a + b);

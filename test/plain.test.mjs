@@ -78,6 +78,7 @@ test("plain: every text is shown as it was written, and nothing in it is acted o
 test("plain: ordinary text stays readable in the Markdown itself", () => {
   for (const text of ["authentication: 1 of 3 endpoint(s) accept requests — POST /save (app.js:2).", "check_dependencies: my_file_name.py:12, version 1.2.3-rc.1.", "v1.26.2"]) assert.equal(plain(text), text);
   assert.equal(plain("See https://e.example/a."), "See `https://e.example/a`.");
+  assert.equal(plain("no some-model-1-20261001 here"), "no `some-model-1-20261001` here");
   assert.equal(plain("left@1.0.0"), "left@\u200b1.0.0");
 });
 
