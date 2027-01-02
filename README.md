@@ -349,7 +349,7 @@ fixes or reports what it finds, and opens the pull request.
 
 ## How it works, and why it is safe to run
 
-The workflow has three jobs, and a fourth with `compare-with-base: true`.
+The workflow has three jobs, `scan`, `review` and `skills`. `compare-with-base: true` adds a fourth, `scan-base`.
 
 - **`scan`** runs wolfproof on the pull request. wolfproof runs the project's tests and builds, so
   this job has no secrets and a read-only token. It hands its result and the diff to the next job.

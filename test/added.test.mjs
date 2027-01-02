@@ -212,6 +212,21 @@ test("a file the base's scan did not read is not compared", () => {
   assert.match(body, /sast \(there: a file was not read\)/);
 });
 
+test("whether the base's scan read a file goes by the name the file had there", () => {
+  const unreadLib = scan([], [], { unreadDirectories: [{ dir: "lib" }] });
+  // Out of a folder that was not read, into one, and from one such folder to another place in it.
+  const head = scan([sast("src/a.js", 2, "aa"), sast("lib/b.js", 2, "bb"), sast("lib/d.js", 2, "dd"), sast("lib/new.js", 2, "ee")]);
+  const r = run(head, unreadLib, renamed("lib/a.js", "src/a.js") + renamed("src/b.js", "lib/b.js") + renamed("lib/c.js", "lib/d.js"));
+  assert.deepEqual(r.states, ["unknown", "added", "unknown", "unknown"]);
+  // What was there is found again where it went, and a folder's name is no beginning of another's.
+  const moved = run(scan([sast("lib/b.js", 2, "bb")]), scan([sast("src/b.js", 2, "bb")], [], { unreadDirectories: [{ dir: "lib" }] }), renamed("src/b.js", "lib/b.js"));
+  assert.deepEqual([moved.states, moved.compared.gone], [["before"], []]);
+  assert.deepEqual(run(scan([sast("src/a.js", 2, "aa")]), unreadLib, renamed("library/a.js", "src/a.js")).states, ["added"]);
+  // One file that was not read: by its old name, also when another file has that name now.
+  const skipped = scan([], [], { skippedFiles: [{ file: "old.js", why: "too large" }] });
+  assert.deepEqual(run(scan([sast("new.js", 2, "aa"), sast("old.js", 2, "bb")]), skipped, renamed("old.js", "new.js") + renamed("app.js", "old.js")).states, ["unknown", "added"]);
+});
+
 test("with no result to compare with, the summary is today's with one line more", () => {
   const head = scan([sast("app.js", 2, "aa")], ["sast: injection: app.js:2."]);
   const diff = diffOf("app.js", replace(2));

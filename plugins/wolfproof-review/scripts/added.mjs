@@ -134,8 +134,8 @@ function unfinished(result, check) {
 }
 
 /** The files a scan says it did not read, as a question about one file. */
-function unreadIn(result, nowNamed = (f) => f) {
-  const files = new Set((result.skippedFiles || []).map((s) => nowNamed(String(s?.file))));
+function unreadIn(result) {
+  const files = new Set((result.skippedFiles || []).map((s) => String(s?.file)));
   const dirs = (result.unreadDirectories || []).map((d) => String(d?.dir));
   return (file) => file !== null && (files.has(file) || dirs.some((d) => d === "." || file.startsWith(`${d}/`)));
 }
@@ -241,7 +241,10 @@ export function compare({ head, base, diff, sorted, ignore = [] }) {
   const side = baseSide(diff);
   const changed = parseDiff(diff);
   const nowNamed = (f) => side.renames.get(f) ?? f;
-  const unreadAtBase = unreadIn(base, nowNamed);
+  // The base's scan knows a file by the name it had there, and that name says which folder it was in.
+  const oldNames = new Map([...side.renames].map(([from, to]) => [to, from]));
+  const notReadAtBase = unreadIn(base);
+  const unreadAtBase = (f) => notReadAtBase(oldNames.get(f) ?? f);
   const unreadAtHead = unreadIn(head);
   const here = recordsOf(head).filter((r) => r.file === null || !isIgnored(r.file));
   const there = recordsOf(base)
