@@ -403,8 +403,8 @@ node scripts/replay.mjs --reviewer <tag or commit> --repo <clone> --base <commit
 - **Without `--pay` no model is called.** It writes the diff, the sorted findings, the prompt and the summary.
 - **With `--pay`** it calls the provider with the key in `REVIEW_API_KEY`, `--times` times (1 to 5). The change, and every
   file the model asks for, go to that provider; it says so first, with the most input tokens the runs can use.
-- **`replay.json`** has the commits, a hash of each input, and for each run the comments, the provider, the model and the
-  tokens as the provider reported them. A count that is not known says so.
+- **`replay.json`** has the commits, a hash of each file in `input/` and of the rulebook, and for each run the
+  comments, the provider, the model and the tokens as the provider reported them. A count that is not known says so.
 - **It never runs the project's code,** so it makes no scan. Give it wolfproof's `--json` result with `--result`, and
   the folder that was made in with `--root`.
 - **Not the same as on GitHub:** no agent-file check, no check against GitHub's own diff, and this machine's `grep`.

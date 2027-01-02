@@ -403,11 +403,10 @@ export async function main(argv, { env = process.env, preload = [], limitMs = LI
       providerAddress: o["base-url"] || o.providerOrigin,
       modelAsked: o.model || "the version's default",
       limits: { maxComments: o.maxComments, maxInputTokens: o.maxInputTokens, minutes: limitMs / 60000 },
+      // By the name each file has in input/, so a file added there has its hash here too.
       sha256: {
-        prompt: sha256(at(IN, "prompt.md")),
-        diff: sha256(at(IN, "diff.patch")),
-        sorted: sha256(at(IN, "sorted.json")),
-        rulebook: sha256(at(PLUGIN, "rulebook", "checks.md")),
+        ...Object.fromEntries(readdirSync(path.join(out, "input")).sort().map((f) => [f, sha256(path.join(out, "input", f))])),
+        "rulebook/checks.md": sha256(at(PLUGIN, "rulebook", "checks.md")),
       },
       linksLeftOut,
       paid: o.pay,

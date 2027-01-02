@@ -3,6 +3,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
@@ -123,7 +124,28 @@ test("without --pay nothing is asked of anyone, with a key at hand too", async (
   assert.deepEqual(readdirSync(s.out).sort(), ["input", "replay.json", "summary.md"]);
   assert.match(readFileSync(path.join(s.out, "input", "diff.patch"), "utf8"), /^\+two\(\);$/m);
   assert.match(readFileSync(path.join(s.out, "input", "prompt.md"), "utf8"), /pr-head/);
-  assert.match(r.record.sha256.prompt, /^[0-9a-f]{64}$/);
+  assert.match(r.record.sha256["prompt.md"], /^[0-9a-f]{64}$/);
+});
+
+test("replay.json has the hash of every file in input/ and of the rulebook, and other earlier comments change one", async (t) => {
+  const s = setup(t);
+  const [result, existing] = [path.join(s.dir, "result.json"), path.join(s.dir, "existing.json")];
+  writeFileSync(result, JSON.stringify({ findings: [], advisories: [] }));
+  const hashes = async (out, body) => {
+    writeFileSync(existing, JSON.stringify([{ path: "app.js", line: 2, body }]));
+    const o = { ...s, out: path.join(s.dir, out) };
+    const r = await replay(o, args(o, "--existing", existing, "--result", result, "--root", "/scanned"));
+    assert.equal(r.code, 0, r.text);
+    const input = path.join(o.out, "input");
+    const { "rulebook/checks.md": rulebook, ...files } = r.record.sha256;
+    assert.match(rulebook, /^[0-9a-f]{64}$/);
+    assert.deepEqual(files, Object.fromEntries(readdirSync(input).sort().map((f) => [f, createHash("sha256").update(readFileSync(path.join(input, f))).digest("hex")])));
+    assert.deepEqual(Object.keys(files), ["diff.patch", "existing.json", "files.txt", "prompt.md", "result.json", "sorted.json"]);
+    return r.record.sha256;
+  };
+  const [one, two] = [await hashes("first", "an earlier comment"), await hashes("second", "another one")];
+  assert.notEqual(one["existing.json"], two["existing.json"]);
+  assert.equal(one["diff.patch"], two["diff.patch"]);
 });
 
 test("before the first request it says where the project's files go, and the most it can use", async (t) => {
