@@ -155,6 +155,8 @@ instead: every finding in scope, no base branch, and one report in the chat from
   ones that diff adds or modifies, read hunk by hunk by each header's line counts, so a changed line
   that looks like a file header is still a line; a file git sees as binary by its content has none. A
   scan diff that differs is flagged in the log and the summary.
+- **The agent-file result is fetched by artifact ID and checked by SHA-256.** The `skills` job gives both as
+  outputs. One that is not there, or not the same, is not used, and the summary says there is no result.
 - **The key is in one step's environment:** the Review step's. A test fails if another step, or the
   job, gets it.
 - **The key goes only to the provider's URL.** Requests refuse redirects, since `fetch` would carry
