@@ -11,12 +11,14 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { main, used } from "../scripts/replay.mjs";
+import { hider, main, used } from "../scripts/replay.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SCRIPT = path.join(ROOT, "scripts", "replay.mjs");
 const GUARD = path.join(ROOT, "scripts", "replay-guard.mjs");
 const KEY = ["stand", "in", "key", "0123456789"].join("-");
+// In a --base-url, where a gateway's token could be.
+const MARKER = ["path", "marker%2B", "7"].join("-");
 
 // A folder for one test, with a project in it: two commits, the second changes app.js.
 function setup(t, more = () => {}) {
@@ -55,8 +57,8 @@ const text = { type: "text", text: "done" };
 const never = () => new Promise(() => setInterval(() => {}, 1000));
 const turns = ${turns};
 globalThis.fetch = (url, init) => {
-  if (!String(url).startsWith("https://api.anthropic.com/")) return real(url, init);
-  appendFileSync(${JSON.stringify(path.join(s.dir, "asked.ndjson"))}, JSON.stringify({ body: JSON.parse(init.body), env: process.env }) + "\\n");
+  if (!/^https:\\/\\/(api\\.anthropic\\.com|gateway\\.example)\\//.test(String(url))) return real(url, init);
+  appendFileSync(${JSON.stringify(path.join(s.dir, "asked.ndjson"))}, JSON.stringify({ url: String(url), body: JSON.parse(init.body), env: process.env }) + "\\n");
   return turns[n++]();
 };
 `
@@ -113,6 +115,89 @@ test("the run's environment has no login of the caller's, and the key is in no f
   assert.deepEqual([seen.GITHUB_TOKEN, seen.GITHUB_REPOSITORY, seen.PR_NUMBER], ["none", "replay/replay", "0"]);
   assert.match(seen.GITHUB_API_URL, /^http:\/\/127\.0\.0\.1:\d+$/);
   for (const f of filesUnder(s.out)) assert.ok(!readFileSync(f, "utf8").includes(KEY), f);
+});
+
+for (const [name, turns, code] of [
+  ["a finished run", ONE_COMMENT, 0],
+  ["a run whose gateway repeats the address in an error", "[async () => new Response(JSON.stringify({ error: { message: 'no such route: ' + url() } }), { status: 404 })]", 1],
+]) {
+  test(`the path of --base-url reaches the gateway and no file or line: ${name}`, async (t) => {
+    const s = setup(t);
+    const source = turns.replace("url()", JSON.stringify(`/team/${MARKER}/v1/messages and ${decodeURIComponent(MARKER)}`));
+    const r = await replay(s, args(s, "--pay", "--base-url", `https://gateway.example/team/${MARKER}`), { preload: [standIn(s, source)] });
+    assert.equal(r.code, code, r.text);
+    assert.equal(asked(s)[0].url, `https://gateway.example/team/${MARKER}/v1/messages`);
+    assert.equal(r.record.providerAddress, "https://gateway.example");
+    assert.match(r.text, /go to anthropic at https:\/\/gateway\.example\./);
+    if (code) assert.match(r.record.runs[0].why, /404: no such route: \/team\/\[path\]\/v1\/messages and \[path\]/);
+    for (const form of [MARKER, decodeURIComponent(MARKER)]) {
+      assert.ok(!r.text.includes(form), r.text);
+      for (const f of filesUnder(s.out)) assert.ok(!readFileSync(f, "utf8").includes(form), f);
+    }
+  });
+}
+
+for (const where of ["deployments/stand-in-1", "anthropic", "provider", "rejected"]) {
+  test(`a --base-url that ends in ${where} leaves the run's own fields as they are`, async (t) => {
+    const s = setup(t);
+    const fields = async (out, base) => {
+      const o = { ...s, out: path.join(s.dir, out) };
+      const r = await replay(o, args(o, "--pay", "--model", "stand-in-1", ...base), { preload: [standIn(s, ONE_COMMENT)] });
+      assert.equal(r.code, 0, r.text);
+      const { calls, ...run } = JSON.parse(readFileSync(path.join(o.out, "run-1", "run.json"), "utf8"));
+      return { run, rejected: r.record.runs[0].rejected, summary: readFileSync(path.join(o.out, "run-1", "summary.md"), "utf8") };
+    };
+    const plain = await fields("plain", []);
+    assert.deepEqual([plain.run.model, plain.run.provider, plain.rejected.offDiff], ["stand-in-1", "anthropic", 1]);
+    assert.deepEqual(await fields("gateway", ["--base-url", `https://gateway.example/${where}`]), plain);
+  });
+}
+
+// The path of --base-url, the model, what the gateway's error says, and what is kept of it.
+const IN_AN_ERROR = [
+  ["abcdefgh/abcdefgh-marker9", "some-model-1", "no /abcdefgh/abcdefgh-marker9", "no /[path]/[path]"],
+  ["abcdefgh-marker9/abcdefgh", "some-model-1", "no /abcdefgh-marker9/abcdefgh", "no /[path]/[path]"],
+  ["some-mod/some-model-1", "some-model-1", "no some-model-1 at /some-mod/some-model-1", "no some-model-1 at /[path]/some-model-1"],
+  ["some-model-1/some-mod", "some-model-1", "no some-model-1 at /some-model-1/some-mod", "no some-model-1 at /some-model-1/[path]"],
+  ["v1/some-model-1", "some-model-1-20261001", "no some-model-1-20261001 at /v1/some-model-1", "no some-model-1-20261001 at /v1/[path]"],
+  ["team/some-mod-marker9", "team/some-mod", "no team/some-mod at /team/some-mod-marker9", "no team/some-mod at /team/[path]"],
+  ["a+b(c$&.*d", "some-model-1", "no /a+b(c$&.*d or /aab(c$&xxd", "no /[path] or /aab(c$&xxd"],
+];
+for (const [where, model, said, kept] of IN_AN_ERROR) {
+  test(`what a gateway's error says of ${where} with the model ${model}`, async (t) => {
+    const s = setup(t);
+    const no = `[async () => new Response(JSON.stringify({ error: { message: ${JSON.stringify(`it said: ${said}.`)} } }), { status: 404 })]`;
+    const r = await replay(s, args(s, "--pay", "--model", model, "--base-url", `https://gateway.example/${where}`), { preload: [standIn(s, no)] });
+    const file = (name) => readFileSync(path.join(s.out, "run-1", name), "utf8");
+    for (const text of [r.record.runs[0].why, JSON.parse(file("run.json")).error, file("log.txt"), r.text]) assert.ok(text.includes(`it said: ${kept}.`), text);
+    // The summary may put a \\ before a sign of Markdown's.
+    assert.ok(file("summary.md").replaceAll("\\", "").includes(`it said: ${kept}.`), file("summary.md"));
+  });
+}
+
+test("an error the reviewer cuts in the middle of a part keeps no piece of 8 characters of it", async (t) => {
+  const s = setup(t);
+  const no = `[async () => new Response(JSON.stringify({ error: { message: ${JSON.stringify(`${"x ".repeat(230)}at /abcdefgh-marker9`)} } }), { status: 404 })]`;
+  const r = await replay(s, args(s, "--pay", "--base-url", "https://gateway.example/abcdefgh-marker9"), { preload: [standIn(s, no)] });
+  assert.match(r.record.runs[0].why, /x at \/\[path\]$/);
+  for (const f of filesUnder(path.join(s.out, "run-1"))) assert.ok(!readFileSync(f, "utf8").includes("abcdefgh"), f);
+  assert.ok(!r.text.includes("abcdefgh"), r.text);
+});
+
+test("the key and the parts of a path are hidden wherever they meet", () => {
+  for (const [key, parts, names, text, kept] of [
+    ["the-key-1", ["the-key-1"], [], "a the-key-1 b", "a [key] b"],
+    ["the-key-1", ["part-the-key-1-end"], [], "a part-the-key-1-end b", "a [key] b"],
+    ["the-key-1", ["the-key-"], [], "a the-key-1 the-key-2", "a [key] [path]2"],
+    ["the-key-1", [], ["model-the-key-1"], "a model-the-key-1", "a model-[key]"],
+    ["the-key-1", ["abcdefgh", "efghijkl"], [], "a abcdefghijkl b", "a [path] b"],
+    ["the-key-1", ["abababab"], [], "ababababab", "[path]"],
+    ["the-key-1", ["abcdefgh"], ["", undefined, "x-abc"], "x-abcdefgh x-abc", "x-[path] x-abc"],
+    ["the-key-1", ["abcdefghijkl"], [], "a abcdefghi", "a [path]"],
+    ["the-key-1", ["abcdefghijkl"], [], "a abcdefg", "a abcdefg"],
+    ["the-key-1", ["abcdefgh"], [], "", ""],
+  ])
+    assert.equal(hider(key, parts, names)(text), kept);
 });
 
 test("without --pay nothing is asked of anyone, with a key at hand too", async (t) => {
@@ -410,6 +495,8 @@ test("wrong use is refused before anything is written or asked", async (t) => {
     [args(s, "--provider", "openai"), /--model/],
     [args(s, "--provider", "other"), /anthropic or openai/],
     [args(s, "--base-url", "http://gateway.example"), /https/],
+    [args(s, "--base-url", `https://gateway.example/v1?api-key=${MARKER}`), /without a query/],
+    [args(s, "--base-url", `https://gateway.example/v1#${MARKER}`), /without a query \(\?\) or a fragment/],
     [args(s, "--result", list), /go together/],
     [args(s, "--result", list, "--root", "/x"), /--result is not what/],
     [args(s, "--head", "no-such"), /--head no-such is not a commit/],
@@ -421,6 +508,7 @@ test("wrong use is refused before anything is written or asked", async (t) => {
     const r = await replay(s, argv, { preload, ...(env ? { env } : {}) });
     assert.equal(r.code, 2, `${argv.slice(10).join(" ")}: ${r.text}`);
     assert.match(r.text, why);
+    assert.ok(!r.text.includes(MARKER), r.text);
   }
   assert.ok(!existsSync(s.out) && !existsSync(inRepo));
   assert.deepEqual(asked(s), []);

@@ -166,8 +166,11 @@ jobs:
       group: wolfproof-review-skills-${{ github.repository }}-${{ github.event.pull_request.number }}
       cancel-in-progress: true
     # none: no agent files changed, so there is no result to hand on, and the review job does not ask.
+    # artifact and sha256 name the result: the review job takes the one with that ID and that content.
     outputs:
       status: ${{ steps.plan.outputs.status }}
+      artifact: ${{ steps.handed.outputs.artifact-id }}
+      sha256: ${{ steps.digest.outputs.sha256 }}
     permissions:
       contents: read
     env:
@@ -260,7 +263,15 @@ jobs:
             node "$CLI" skills-scan --plan "$RUNNER_TEMP/wolfproof-skills/plan.json" --status "$STATUS" --out "$RUNNER_TEMP/wolfproof-skills/skills.json"
           fi
 
+      - name: Note the result's SHA-256
+        id: digest
+        if: ${{ !cancelled() && steps.plan.outputs.status != '' && steps.plan.outputs.status != 'none' }}
+        run: |
+          f="$RUNNER_TEMP/wolfproof-skills/skills.json"
+          if [ -f "$f" ]; then echo "sha256=$(sha256sum < "$f" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"; fi
+
       - name: Hand the result to the review job
+        id: handed
         if: ${{ !cancelled() && steps.plan.outputs.status != '' && steps.plan.outputs.status != 'none' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -334,21 +345,31 @@ jobs:
           find "$IN" -mindepth 1 -maxdepth 1 \( ! -type f -o ! \( -name diff.patch -o -name files.txt -o -name result.json -o -name meta.json \) \) -exec rm -rf {} +
           ls -A "$IN"
 
+      # By the ID the skills job gave. With no ID the action would fetch every artifact of the run, so then
+      # this step does not run, and the summary says there is no result.
       - name: Download the agent-file check
-        if: needs.skills.outputs.status != '' && needs.skills.outputs.status != 'none'
+        if: needs.skills.outputs.artifact != ''
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: wolfproof-review-skills
+          artifact-ids: ${{ needs.skills.outputs.artifact }}
           path: .wolfproof-review-skills
 
       # The skills job runs no code from the pull request, but its result holds text SkillSpector's
-      # model wrote about the pull request's files. Keep the one file, as a plain file; review.mjs keeps
-      # only the fields it expects, and comments only on lines this job's own diff says changed.
+      # model wrote about the pull request's files. Keep the one file, as a plain file with the SHA-256 the
+      # skills job gave; review.mjs keeps only the fields it expects, and comments only on lines this
+      # job's own diff says changed.
       - name: Keep only the agent-file result
+        env:
+          SHA256: ${{ needs.skills.outputs.sha256 }}
         run: |
           mkdir -p .wolfproof-review-skills
           find .wolfproof-review-skills -mindepth 1 -maxdepth 1 \( ! -type f -o ! -name skills.json \) -exec rm -rf {} +
+          f=.wolfproof-review-skills/skills.json
+          if [ -f "$f" ] && [ "$(sha256sum < "$f" | cut -d ' ' -f 1)" != "$SHA256" ]; then
+            echo "::warning::The agent-file result is not the one the skills job handed over, so it is not used."
+            rm -f "$f"
+          fi
           ls -A .wolfproof-review-skills
 
       # The change itself, from the pull request's commits, in place of the scan's diff.patch and

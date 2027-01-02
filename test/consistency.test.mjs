@@ -1,7 +1,10 @@
 // The versions this repository pins, in the several places each one is written, agree.
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import test from "node:test";
 
 const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
@@ -139,9 +142,8 @@ test("the skills job: a read-only token, the key in its scan step only, SkillSpe
   assert.ok(review.indexOf("- name: Keep only the agent-file result") > review.indexOf("- name: Download the agent-file check"));
   // With no agent files changed there is no artifact: the download is skipped, not failed.
   assert.match(job, /\n    outputs:\n      status: \$\{\{ steps\.plan\.outputs\.status \}\}\n/);
-  assert.match(review, /- name: Download the agent-file check\n        if: needs\.skills\.outputs\.status != '' && needs\.skills\.outputs\.status != 'none'\n/);
   // The upload's condition is the same, so whenever the review job asks, there is something to fetch.
-  assert.match(job, /- name: Hand the result to the review job\n        if: \$\{\{ !cancelled\(\) && steps\.plan\.outputs\.status != '' && steps\.plan\.outputs\.status != 'none' \}\}\n/);
+  assert.match(job, /- name: Hand the result to the review job\n        id: handed\n        if: \$\{\{ !cancelled\(\) && steps\.plan\.outputs\.status != '' && steps\.plan\.outputs\.status != 'none' \}\}\n/);
   assert.match(review, /find \.wolfproof-review-skills -mindepth 1 -maxdepth 1 \\\( ! -type f -o ! -name skills\.json \\\) -exec rm -rf \{\} \+/);
 });
 
@@ -226,4 +228,57 @@ test("the review job computes the diff from the pull request's commits, and ever
   assert.match(step("Review"), /--diff "\$IN\/diff\.patch"/);
   assert.match(step("Check where the comments landed"), /--diff "\$IN\/diff\.patch"/);
   assert.doesNotMatch(step("Review"), /wolfproof-review-git/, "the model's tools never get the history");
+});
+
+test("the agent-file result is the one the skills job handed over, by artifact ID and SHA-256", () => {
+  const stepOf = (job, name) => {
+    const step = job.split(/\n      - name: /).find((st) => st.startsWith(`${name}\n`));
+    assert.ok(step, name);
+    return step;
+  };
+  const script = (step) => /\n        run: \|\n((?: {10}.*(?:\n|$)|\n)+)/.exec(step)[1].replace(/^ {10}/gm, "");
+  const skills = workflow.slice(workflow.indexOf("\n  skills:\n"), workflow.indexOf("\n  review:\n"));
+  const review = workflow.slice(workflow.indexOf("\n  review:\n"));
+  assert.match(skills, /\n      artifact: \$\{\{ steps\.handed\.outputs\.artifact-id \}\}\n      sha256: \$\{\{ steps\.digest\.outputs\.sha256 \}\}\n/);
+  assert.match(stepOf(skills, "Hand the result to the review job"), /\n        id: handed\n/);
+  const download = stepOf(review, "Download the agent-file check");
+  // Without an ID the action would fetch every artifact of the run, so then it does not start.
+  assert.match(download, /\n        if: needs\.skills\.outputs\.artifact != ''\n/);
+  assert.match(download, /\n          artifact-ids: \$\{\{ needs\.skills\.outputs\.artifact \}\}\n/);
+  assert.doesNotMatch(download, /\n          (name|pattern):/);
+  const keep = stepOf(review, "Keep only the agent-file result");
+  assert.match(keep, /\n          SHA256: \$\{\{ needs\.skills\.outputs\.sha256 \}\}\n/);
+
+  // The two steps themselves, one after the other.
+  const dir = mkdtempSync(path.join(tmpdir(), "agent-file-result-"));
+  try {
+    const sh = (text, env) => execFileSync("bash", ["-e", "-c", text], { cwd: dir, encoding: "utf8", env: { PATH: process.env.PATH, RUNNER_TEMP: dir, ...env } });
+    const result = path.join(dir, "wolfproof-skills", "skills.json");
+    mkdirSync(path.dirname(result));
+    writeFileSync(result, '{"status":"ran"}\n');
+    writeFileSync(path.join(dir, "output"), "");
+    sh(script(stepOf(skills, "Note the result's SHA-256")), { GITHUB_OUTPUT: path.join(dir, "output") });
+    const sha = /^sha256=([0-9a-f]{64})\n$/.exec(readFileSync(path.join(dir, "output"), "utf8"))[1];
+    const got = path.join(dir, ".wolfproof-review-skills", "skills.json");
+    const arrive = (text, env) => {
+      rmSync(path.dirname(got), { recursive: true, force: true });
+      if (text !== null) {
+        mkdirSync(path.dirname(got));
+        writeFileSync(got, text);
+        writeFileSync(path.join(path.dirname(got), "other"), "");
+      }
+      const out = sh(script(keep), env);
+      return { out, kept: readdirSync(path.dirname(got)) };
+    };
+    assert.deepEqual(arrive('{"status":"ran"}\n', { SHA256: sha }).kept, ["skills.json"]);
+    for (const [text, env] of [['{"status":"run"}\n', { SHA256: sha }], ['{"status":"ran"}\n', { SHA256: "" }]]) {
+      const r = arrive(text, env);
+      assert.deepEqual(r.kept, []);
+      assert.match(r.out, /^::warning::The agent-file result is not the one the skills job handed over/m);
+    }
+    const none = arrive(null, { SHA256: "" });
+    assert.deepEqual([none.kept, /::warning::/.test(none.out)], [[], false]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
