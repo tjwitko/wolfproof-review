@@ -171,7 +171,7 @@ for (const [where, model, said, kept] of IN_AN_ERROR) {
     const file = (name) => readFileSync(path.join(s.out, "run-1", name), "utf8");
     for (const text of [r.record.runs[0].why, JSON.parse(file("run.json")).error, file("log.txt"), r.text]) assert.ok(text.includes(`it said: ${kept}.`), text);
     // The summary writes it as Markdown that shows it as plain text.
-    assert.ok(file("summary.md").replace(/[\\`]/g, "").replaceAll("&amp;", "&").includes(`it said: ${kept}.`), file("summary.md"));
+    assert.ok(file("summary.md").replace(/[\\`\u200b]/g, "").replaceAll("&amp;", "&").includes(`it said: ${kept}.`), file("summary.md"));
   });
 }
 
