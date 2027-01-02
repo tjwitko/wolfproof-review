@@ -24,6 +24,8 @@ question: what did this change add or touch?
     has gone up since an earlier review of the pull request (one where every check ran).
   - With no model's review (no key, a fork, or a review that did not finish), the other findings in
     the files the pull request touched are listed too, folded.
+  - With [`compare-with-base: true`](#list-only-what-a-pull-request-adds), what the pull request adds is listed
+    apart from what was already there.
 - **Inline comments from the model**, on changed lines only, up to 15 per run. Each one names the
   wolfproof rule it falls under and suggests a fix.
   - For each scanner finding on a changed line, the model reads the code. It says whether the finding
@@ -71,6 +73,7 @@ That is all, for Claude Sonnet 5.5 through Anthropic's API. Optional inputs, und
 | `max-input-tokens` | `1000000` | The most prompt tokens one review uses across its turns, cached or not. A review that would go past it stops, and the summary says so |
 | `on-unfinished` | `warn` | What the review job does when a review that was due did not finish: `warn` keeps the check green and says so at the top of the summary, `fail` fails the check. See [When a review does not finish](#when-a-review-does-not-finish) |
 | `paths-ignore` | *(none)* | Globs, one per line or comma-separated, to leave out, such as generated or vendored code |
+| `compare-with-base` | `false` | Scan the commit the pull request started from too, and list what the pull request adds. See [List only what a pull request adds](#list-only-what-a-pull-request-adds) |
 
 With OpenAI, for example:
 
@@ -85,6 +88,25 @@ With OpenAI, for example:
 
 The `openai` provider has not yet been run against a live endpoint. Its tests run against recorded
 request and response shapes only.
+
+### List only what a pull request adds
+
+By default a finding counts as on the change when it is on a line the pull request touched. With
+`compare-with-base: true` the same scan also runs on the commit the pull request started from (the merge base), and
+the summary compares the two by the ID wolfproof gives each finding:
+
+- **Added by this change:** not there at the start, wherever it is. One away from the changed lines says so, and one
+  that may only have moved with its code names the file it left.
+- **Blocks now, did not before this change:** an advisory, or one that a review or a snapshot had set aside.
+- **Already there before this change, on lines it touches:** by name. Those elsewhere are only counted.
+- **No longer reported:** a count. A fix does that, and so does an exemption.
+
+What cannot be compared is never called old. A finding without an ID, one of a check that did not finish at the start,
+or one in a file that scan did not read stays where its lines put it. When a check or the whole scan could not be
+compared, one line says why.
+
+The second scan is a job of its own, so a review takes little longer and uses about twice the scan's runner minutes.
+Only the summary uses it: the model reviews the same input either way, and no finding fails the build.
 
 ### When a review does not finish
 
@@ -325,10 +347,13 @@ fixes or reports what it finds, and opens the pull request.
 
 ## How it works, and why it is safe to run
 
-The workflow has three jobs.
+The workflow has three jobs, and a fourth with `compare-with-base: true`.
 
 - **`scan`** runs wolfproof on the pull request. wolfproof runs the project's tests and builds, so
   this job has no secrets and a read-only token. It hands its result and the diff to the next job.
+- **`scan-base`**, with `compare-with-base: true`, runs the same wolfproof on the commit the pull request started
+  from, also with no secrets and a read-only token. It is apart from `scan` because that job runs the pull request's
+  code. The `review` job takes its result by artifact ID and only with the SHA-256 the job gave.
 - **`review`** runs no code from the pull request.
   - The base branch is checked out at the root, and the pull request beside it, as files to read.
   - It computes the diff itself, from the pull request's commits, rather than trust the scan job,
@@ -366,6 +391,10 @@ Everything is pinned: wolfproof by release tag, SkillSpector and every action by
   location. Today the location is read out of each finding's text, so a finding that names no file
   is matched by file kind: a dependency finding counts as touched when the change edits
   `requirements.txt`. That is why nothing here blocks.
+- **Comparing with the base goes by wolfproof's finding IDs,** so it is as good as they are. Findings of the Terraform
+  checks have none, and are sorted by lines as without it. A finding on a line that was rewritten or re-indented can
+  show as added, with the old one counted as no longer reported. Of identical lines in one file, all are named when the
+  diff does not tell which is new.
 - **No finding fails the build.** An opt-in to fail only on new blocking findings will follow
   wolfproof's support for snapshotting existing findings. See [PLAN.md](PLAN.md). The one thing that
   can fail the check today is a review that did not finish, and only with `on-unfinished: fail`.
@@ -406,7 +435,8 @@ node scripts/replay.mjs --reviewer <tag or commit> --repo <clone> --base <commit
 - **`replay.json`** has the commits, a hash of each file in `input/` and of the rulebook, and for each run the
   comments, the provider, the model and the tokens as the provider reported them. A count that is not known says so.
 - **It never runs the project's code,** so it makes no scan. Give it wolfproof's `--json` result with `--result`, and
-  the folder that was made in with `--root`.
+  the folder that was made in with `--root`. With `--base-result`, a result for the commit the change started from,
+  the summary lists what the change adds.
 - **Not the same as on GitHub:** no agent-file check, no check against GitHub's own diff, and this machine's `grep`.
   A link in the project that leads out of it is left out. On a disk that ignores letter case, a project with two
   files whose names differ only in case cannot be replayed: it stops with exit 1 and names the file.

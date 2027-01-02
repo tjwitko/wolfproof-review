@@ -2,7 +2,7 @@
 // Runs a given version of the reviewer on a given change, and posts nothing. For comparing versions.
 //
 //   node scripts/replay.mjs --reviewer REF --repo DIR --base COMMIT --head COMMIT --out DIR
-//       [--result F --root DIR] [--existing F] [--paths-ignore GLOBS]
+//       [--result F --root DIR [--base-result F]] [--existing F] [--paths-ignore GLOBS]
 //       [--provider P] [--model M] [--base-url U] [--max-comments N] [--max-input-tokens N]
 //       [--pay [--times N]]
 //
@@ -10,6 +10,7 @@
 //   --repo       a local clone that has both commits; it is read, never changed, and nothing is fetched
 //   --out        a new or empty folder outside any repository
 //   --result     wolfproof's --json result for the head commit, and --root the folder it was made in
+//   --base-result  the same for the commit the change started from: the summary then lists what the change adds
 //   --existing   comments already on the pull request, as a JSON list
 //   --pay        call the model, with the key in REVIEW_API_KEY. Without it no model is called: the sorted
 //                findings, the prompt and the summary are written, and that is all
@@ -37,6 +38,7 @@ const GUARD = path.join(HERE, "replay-guard.mjs");
 const PLUGIN = ".wolfproof-review/plugins/wolfproof-review";
 const CLI = `${PLUGIN}/scripts/review.mjs`;
 const IN = ".wolfproof-review-input";
+const BASE = ".wolfproof-review-base";
 const PROVIDERS = { anthropic: "https://api.anthropic.com", openai: "https://api.openai.com" };
 // The Review step's own limit in review.yml.
 const LIMIT_MS = 25 * 60 * 1000;
@@ -53,6 +55,7 @@ const OPTIONS = {
   out: { type: "string" },
   result: { type: "string" },
   root: { type: "string" },
+  "base-result": { type: "string" },
   existing: { type: "string" },
   "paths-ignore": { type: "string", default: "" },
   provider: { type: "string", default: "anthropic" },
@@ -80,6 +83,7 @@ function readOptions(argv, env) {
   }
   for (const name of ["reviewer", "repo", "base", "head", "out"]) if (!o[name]) throw new Usage(`--${name} is missing`);
   if (Boolean(o.result) !== Boolean(o.root)) throw new Usage("--result and --root go together: the result, and the folder it was made in");
+  if (o["base-result"] && !o.result) throw new Usage("--base-result goes with --result: it is what the result is compared with");
   if (!PROVIDERS[o.provider]) throw new Usage(`--provider is ${Object.keys(PROVIDERS).join(" or ")}`);
   if (o.provider !== "anthropic" && !o.model) throw new Usage(`the ${o.provider} provider needs --model`);
   let providerOrigin = PROVIDERS[o.provider];
@@ -363,12 +367,13 @@ export async function main(argv, { env = process.env, preload = [], limitMs = LI
   try {
     const o = readOptions(argv, env);
     const result = o.result ? json(o.result, "--result", (v) => v && typeof v === "object" && !Array.isArray(v)) : null;
+    if (o["base-result"]) json(o["base-result"], "--base-result", (v) => v && typeof v === "object" && !Array.isArray(v));
     const existing = o.existing ? json(o.existing, "--existing", Array.isArray) : [];
     for (const s of Object.keys(SIGNALS)) process.on(s, onSignal);
 
     work = realpathSync(mkdtempSync(path.join(os.tmpdir(), "wolfproof-replay-")));
     const at = (...p) => path.join(work, ...p);
-    for (const d of [".wolfproof-review", "pr-head", IN]) mkdirSync(at(d));
+    for (const d of [".wolfproof-review", "pr-head", IN, BASE]) mkdirSync(at(d));
     const reviewerGit = gitOn(HERE, at("reviewer.git"), at(".wolfproof-review"));
     const git = gitOn(path.resolve(o.repo), at("target.git"), at("pr-head"));
     const reviewer = commit(reviewerGit, o.reviewer, "--reviewer");
@@ -382,6 +387,7 @@ export async function main(argv, { env = process.env, preload = [], limitMs = LI
     }
     writeFiles(reviewerGit, reviewer);
     if (!existsSync(at(PLUGIN, "scripts", "agent.mjs"))) throw new Usage(`${o.reviewer} cannot be replayed: the scripts run the review themselves from v0.3.0 on`);
+    if (o["base-result"] && !existsSync(at(PLUGIN, "scripts", "added.mjs"))) throw new Usage(`${o.reviewer} does not compare with the base, so --base-result says nothing to it`);
     const out = outFolder(o.out);
 
     // The change, with the workflow's own command, and the head's files without what the workflow removes.
@@ -392,6 +398,7 @@ export async function main(argv, { env = process.env, preload = [], limitMs = LI
     for (const f of [".git", ".claude", ".claude.json", ".mcp.json"]) rmSync(at("pr-head", f), { recursive: true, force: true });
     const linksLeftOut = dropLinksOut(at("pr-head"));
     if (result) writeFileSync(at(IN, "result.json"), readFileSync(o.result));
+    if (o["base-result"]) writeFileSync(at(BASE, "base-result.json"), readFileSync(o["base-result"]));
     writeFileSync(at(IN, "existing.json"), JSON.stringify(existing, null, 2));
     writeFileSync(at(IN, "meta.json"), JSON.stringify({ head, mergeBase, scanNote: result ? "" : "No scan was given to this replay.", root: o.root || "" }));
 
@@ -439,9 +446,12 @@ export async function main(argv, { env = process.env, preload = [], limitMs = LI
       return r.stdout;
     };
 
+    // Outside the folder the model reads, as in the workflow.
+    const added = o["base-result"] ? ["--added", `${BASE}/added.json`] : [];
     await step([
       "sort", ...(result ? ["--result", `${IN}/result.json`] : []), "--diff", `${IN}/diff.patch`, "--files", `${IN}/files.txt`,
       "--root", o.root || "", "--ignore", o["paths-ignore"], "--meta", `${IN}/meta.json`, "--out", `${IN}/sorted.json`,
+      ...added, ...(o["base-result"] ? ["--base-result", `${BASE}/base-result.json`] : []),
     ]);
     await step([
       "prompt", "--agent", `${PLUGIN}/agents/wolfproof-reviewer.md`, "--sorted", `${IN}/sorted.json`, "--diff", `${IN}/diff.patch`,
@@ -451,6 +461,7 @@ export async function main(argv, { env = process.env, preload = [], limitMs = LI
 
     mkdirSync(path.join(out, "input"));
     for (const f of readdirSync(at(IN))) if (f !== "meta.json") writeFileSync(path.join(out, "input", f), readFileSync(at(IN, f)));
+    for (const f of readdirSync(at(BASE))) writeFileSync(path.join(out, "input", f), readFileSync(at(BASE, f)));
     const record = {
       made: new Date().toISOString(),
       reviewer: { asked: o.reviewer, commit: reviewer },
@@ -477,7 +488,7 @@ export async function main(argv, { env = process.env, preload = [], limitMs = LI
     if (linksLeftOut.outside + linksLeftOut.broken) log(`links left out: ${linksLeftOut.outside} that lead out of the project, ${linksLeftOut.broken} that lead nowhere`);
 
     if (!o.pay) {
-      writeFileSync(path.join(out, "summary.md"), await step(["summary", "--sorted", `${IN}/sorted.json`, "--status", "no-key"]));
+      writeFileSync(path.join(out, "summary.md"), await step(["summary", "--sorted", `${IN}/sorted.json`, ...added, "--status", "no-key"]));
       log(`no model was called. Written to ${out}`);
       return 0;
     }
@@ -547,7 +558,7 @@ export async function main(argv, { env = process.env, preload = [], limitMs = LI
       const t = run.tokens;
       log(`run ${n}: ${run.status}${why ? ` (${why})` : ""}, ${comments.length} comment(s); tokens: ${t.input} input, ${t.cacheRead} read from the cache, ${t.cacheWrite} written to it, ${t.output} output${t.complete ? "" : " (not complete)"}`);
       if (signal) throw new Stopped();
-      writeFileSync(path.join(dir, "summary.md"), await step(["summary", "--sorted", `${IN}/sorted.json`, ...(own ? ["--run", `${IN}/run.json`] : []), "--status", "failed"]));
+      writeFileSync(path.join(dir, "summary.md"), await step(["summary", "--sorted", `${IN}/sorted.json`, ...added, ...(own ? ["--run", `${IN}/run.json`] : []), "--status", "failed"]));
     }
     log(`Written to ${out}`);
     return record.runs.every((r) => r.status === "finished") ? 0 : 1;

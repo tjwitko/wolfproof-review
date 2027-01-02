@@ -425,18 +425,69 @@ export function baselineIn(body) {
   return m ? { outside: Number(m[1]), wolfproof: m[2] } : null;
 }
 
+const NAMED_PLACES = 20;
+const SET_ASIDE = new Set(["known", "reviewed"]);
+const STATE = { blocking: "**blocking**", advisory: "advisory", known: "known, set aside", reviewed: "reviewed, set aside" };
+
+/** What of the comparison with the base is listed, and what is only counted. */
+function comparedParts(compared) {
+  const of = (state) => compared.entries.filter((e) => e.state === state);
+  const old = of("before").filter((e) => !SET_ASIDE.has(e.as));
+  // One that is listed with the added ones, among identical lines, is not listed a second time.
+  const onLine = old.filter((e) => e.places.length === 1 && e.places[0].touched);
+  return { added: of("added"), worse: of("worse"), onLine, elsewhere: old.filter((e) => !onLine.includes(e)) };
+}
+const total = (entries) => entries.reduce((n, e) => n + e.count, 0);
+const blockingOf = (entries) => entries.filter((e) => e.as === "blocking");
+
+/** The list of compared findings: one line for each text, state and note, with every place it holds for. */
+function comparedLines(entries) {
+  const groups = new Map();
+  for (const e of entries) {
+    const [p] = e.places;
+    const notes = [];
+    if (e.was) notes.push(e.was === "advisory" ? "an advisory before this change" : `set aside as ${e.was} before this change`);
+    if (e.movedFrom) notes.push(`may have moved from ${code(e.movedFrom)}`);
+    // Only where the file is known: most dependency findings name none.
+    if (e.state !== "before" && e.places.length === 1 && p.file && (p.line ? !p.touched : !p.inChange)) notes.push("not on a line this change touches");
+    const one = e.places.length > 1;
+    if (one) notes.push(`${e.count} of these ${e.places.length}, on identical lines`);
+    const places = e.places.map((x) => (x.file ? `${x.file}${x.line ? `:${x.line}` : ""}` : null)).filter(Boolean);
+    // A text that stands for several findings does not say which one a place without a line is.
+    const names = !e.text || !places.length || (e.text.shared && !p.line) ? [...new Set([...(e.text ? [] : places), e.id])] : places;
+    const said = e.text ? `**${escapeMd(e.text.check)}**: ${escapeMd(firstLine(e.text.message.replace(`${e.text.check}: `, "")))}` : `**${escapeMd(e.check)}**`;
+    const key = JSON.stringify([said, e.as, notes, Boolean(e.text?.shared), one ? e.id : ""]);
+    if (!groups.has(key)) groups.set(key, { said, as: e.as, notes, shared: Boolean(e.text?.shared), names: [] });
+    groups.get(key).names.push(...names);
+  }
+  return [...groups.values()]
+    .sort((a, b) => (b.as === "blocking") - (a.as === "blocking"))
+    .map((g) => {
+      const shown = g.names.slice(0, NAMED_PLACES).map(code).join(", ") + (g.names.length > NAMED_PLACES ? `, +${g.names.length - NAMED_PLACES} more` : "");
+      return `- ${STATE[g.as]} · ${g.said} — ${g.shared ? "of these, " : ""}${shown}${g.notes.length ? ` (${g.notes.join("; ")})` : ""}`;
+    });
+}
+
 /**
  * The one summary comment, rewritten on each push.
  * @param {object} sorted sortFindings' output
- * @param {{ review?: {status: string, model?: string, posted?: number, offDiff?: Array<{path: string, line: number}>, note?: string, stopped?: string, maxInputTokens?: number, onUnfinished?: string}, skills?: string, previous?: string }} extra
+ * @param {{ review?: {status: string, model?: string, posted?: number, offDiff?: Array<{path: string, line: number}>, note?: string, stopped?: string, maxInputTokens?: number, onUnfinished?: string}, skills?: string, previous?: string, compared?: object|null }} extra
  *   previous: the summary comment an earlier push left, if there is one
+ *   compared: added.mjs's answer, when the base was to be scanned too. Without it the summary sorts by lines only
  */
-export function renderSummary(sorted, { review = { status: "not-run" }, skills = "", previous = "" } = {}) {
+export function renderSummary(sorted, { review = { status: "not-run" }, skills = "", previous = "", compared = null } = {}) {
   const m = sorted.meta || {};
   const head = m.head ? ` \`${String(m.head).slice(0, 7)}\`` : "";
   const out = [MARKER, "### wolfproof review", ""];
-  const placed = { change: [], unplaced: [], other: [] };
-  for (const f of sorted.findings) placed[placeOf(f)].push(f);
+  const sortedOut = (findings) => {
+    const by = { change: [], unplaced: [], other: [] };
+    for (const f of findings) by[placeOf(f)].push(f);
+    return by;
+  };
+  const all = sortedOut(sorted.findings);
+  const cmp = sorted.scan.ran && compared?.status === "compared" ? comparedParts(compared) : null;
+  // With a comparison, the lines a finding is on decide only for one that could not be compared.
+  const placed = cmp ? sortedOut(compared.rest) : all;
   // An advisory with no line is a note about the project or the file, and only counted.
   const unplaced = placed.unplaced.filter((f) => f.severity === "blocking");
   const blockingIn = (list) => list.filter((f) => f.severity === "blocking").length;
@@ -446,12 +497,24 @@ export function renderSummary(sorted, { review = { status: "not-run" }, skills =
     out.push(`wolfproof did not produce a result for${head || " this change"}, so there are no scanner findings below. ${m.scanNote || "See the scan job's log."}`);
   } else {
     const s = sorted.scan;
-    out.push(
-      `wolfproof ${m.wolfproof || ""} scanned${head}: **${placed.change.length ? `${placed.change.length} finding(s) on this change, ${blockingIn(placed.change)} blocking` : "no finding on this change's lines"}${unplaced.length ? `, and ${unplaced.length} blocking that may be from it` : ""}**${s.outcome === "incomplete" ? ", and the scan did not finish every check" : ""}. ` +
+    const incomplete = s.outcome === "incomplete" ? ", and the scan did not finish every check" : "";
+    if (cmp) {
+      const { added, worse } = cmp;
+      out.push(
+        `wolfproof ${m.wolfproof || ""} scanned${head} and the commit it started from: **${added.length ? `${total(added)} finding(s) added by this change, ${total(blockingOf(added))} blocking` : "no finding added by this change"}` +
+          `${worse.length ? `, and ${total(worse)} that blocks now and did not before` : ""}${placed.change.length ? `, and ${placed.change.length} on this change that could not be compared, ${blockingIn(placed.change)} blocking` : ""}` +
+          `${unplaced.length ? `, and ${unplaced.length} blocking that may be from it` : ""}**${incomplete}. This review is comment-only: no finding fails the build.`
+      );
+    } else out.push(
+      `wolfproof ${m.wolfproof || ""} scanned${head}: **${placed.change.length ? `${placed.change.length} finding(s) on this change, ${blockingIn(placed.change)} blocking` : "no finding on this change's lines"}${unplaced.length ? `, and ${unplaced.length} blocking that may be from it` : ""}**${incomplete}. ` +
         `This review is comment-only: no finding fails the build.`
     );
     if (s.error) out.push("", `> wolfproof stopped early: ${escapeMd(firstLine(s.error, 300))}`);
     if (s.couldNotRun.length) out.push("", `> Not checked on this runner: ${escapeMd(s.couldNotRun.map((c) => firstLine(c, 160)).join("; "))}`);
+    if (compared && !cmp) out.push("", `> Not compared with the commit this change started from: ${escapeMd(compared.why)}. The findings are sorted by the lines this change touches.`);
+    if (cmp && compared.notCompared.length) {
+      out.push("", `> Not compared with the commit this change started from: ${compared.notCompared.map((c) => `${escapeMd(c.check)} (there: ${escapeMd(c.why)})`).join("; ")}. Findings of ${compared.notCompared.length === 1 ? "this check" : "these checks"} are sorted by the lines this change touches.`);
+    }
   }
   out.push("", `The change: ${sorted.change.lines} line(s) added or modified in ${sorted.change.files} file(s).`);
   if (m.diffMismatch) {
@@ -470,13 +533,29 @@ export function renderSummary(sorted, { review = { status: "not-run" }, skills =
   };
   const fold = (title, list) => out.push("", `<details><summary>${title}</summary>`, "", ...lines(list), "", "</details>");
 
-  if (placed.change.length) out.push("", `#### On this change (${placed.change.length})`, "", ...lines(placed.change));
+  if (cmp?.added.length) out.push("", `#### Added by this change (${total(cmp.added)})`, "", ...comparedLines(cmp.added));
+  if (cmp?.worse.length) out.push("", `#### Blocks now, did not before this change (${total(cmp.worse)})`, "", ...comparedLines(cmp.worse));
+  if (placed.change.length) out.push("", `#### On this change${cmp ? ", not compared" : ""} (${placed.change.length})`, "", ...lines(placed.change));
   if (unplaced.length) fold(`May be from this change: ${unplaced.length} blocking finding(s) the scanner gives no line for`, unplaced);
 
-  const outside = blockingIn(placed.other);
+  if (cmp?.onLine.length) out.push("", `#### Already there before this change, on lines it touches (${total(cmp.onLine)})`, "", ...comparedLines(cmp.onLine));
+
+  const outside = blockingIn(all.other);
   const before = baselineIn(previous);
   const same = before && before.wolfproof === m.wolfproof;
-  if (outside) {
+  if (cmp) {
+    const old = total(blockingOf(cmp.elsewhere));
+    const other = blockingIn(placed.other);
+    const how = "**The code owners should review them.** Run `/wolfproof-review --all` for the full list ([how](https://github.com/tjwitko/wolfproof-review#audit-the-whole-repository)).";
+    if (old || other) {
+      out.push("", "> [!IMPORTANT]");
+      if (old) out.push(`> **Already there before this change, elsewhere: ${old} blocking finding(s).**${other ? "" : ` ${how}`}`);
+      if (other) out.push(...(old ? [">"] : []), `> **Not compared, and not on lines this change touches: ${other}${old ? " more" : ""} blocking finding(s).** ${how}`);
+    }
+    // An exemption or an ignore entry takes findings away too, so it is said, and not as a fix.
+    const gone = compared.gone.reduce((n, c) => n + c.count, 0);
+    if (gone) out.push("", `${gone} finding(s) from before this change are no longer reported (${compared.gone.map((c) => `${escapeMd(c.check)}: ${c.count}`).join(", ")}).`);
+  } else if (outside) {
     out.push(
       "",
       `> [!IMPORTANT]`,
@@ -488,8 +567,10 @@ export function renderSummary(sorted, { review = { status: "not-run" }, skills =
   }
   // With no model to read the files the change touched, their other findings stay readable here.
   const touched = review.status === "ran" ? [] : placed.other.filter((f) => f.group === "changed-file");
+  const near = review.status === "ran" || !cmp ? [] : cmp.elsewhere.filter((e) => e.places.length === 1 && e.places[0].inChange);
+  if (near.length) out.push("", `<details><summary>Already there before this change, in files it touches: ${total(near)} finding(s)</summary>`, "", ...comparedLines(near), "", "</details>");
   if (touched.length) fold(`Not on changed lines, in files this change touched: ${touched.length} finding(s)`, touched);
-  const notes = [...placed.unplaced.filter((f) => !unplaced.includes(f)), ...placed.other.filter((f) => !touched.includes(f))].filter((f) => f.severity !== "blocking").length;
+  const notes = [...placed.unplaced.filter((f) => !unplaced.includes(f)), ...placed.other.filter((f) => !touched.includes(f))].filter((f) => f.severity !== "blocking").length + (cmp ? total(cmp.elsewhere.filter((e) => e.as === "advisory" && !near.includes(e))) : 0);
   if (notes || sorted.counts.ignored) {
     out.push("", `<sub>${notes} advisory note(s) not on this change, not listed${sorted.counts.ignored ? `; ${sorted.counts.ignored} finding(s) in ignored paths` : ""}.</sub>`);
   }

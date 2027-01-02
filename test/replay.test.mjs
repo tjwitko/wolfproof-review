@@ -200,6 +200,24 @@ test("the key and the parts of a path are hidden wherever they meet", () => {
     assert.equal(hider(key, parts, names)(text), kept);
 });
 
+test("with --base-result the summary lists what the change adds, and the model's input is the same", async (t) => {
+  const s = setup(t);
+  const record = (line) => ({ id: `sast:rule:app.js:${line}`, check: "sast", file: "app.js", line, blocking: true, known: false, reviewed: false });
+  const scan = (...lines) => JSON.stringify({ exitCode: 1, findings: lines.map((l) => ({ message: `sast: number ${l}: app.js:${l}.` })), advisories: [], records: lines.map(record), summary: [{ check: "sast", ran: true }] });
+  const [result, base] = [path.join(s.dir, "result.json"), path.join(s.dir, "base.json")];
+  writeFileSync(result, scan(1, 2));
+  writeFileSync(base, scan(1));
+  const given = ["--result", result, "--root", "/scanned"];
+  const [one, two] = [{ ...s, out: path.join(s.dir, "first") }, { ...s, out: path.join(s.dir, "second") }];
+  const [plain, r] = [await replay(one, args(one, ...given)), await replay(two, args(two, ...given, "--base-result", base))];
+  assert.deepEqual([plain.code, r.code], [0, 0], plain.text + r.text);
+  assert.match(readFileSync(path.join(two.out, "summary.md"), "utf8"), /#### Added by this change \(1\)\n\n- .*number 2: app\.js:2\./);
+  assert.doesNotMatch(readFileSync(path.join(one.out, "summary.md"), "utf8"), /Added by this change/);
+  const { "added.json": added, "base-result.json": kept, ...rest } = r.record.sha256;
+  assert.match(added + kept, /^[0-9a-f]{128}$/);
+  assert.deepEqual(rest, plain.record.sha256);
+});
+
 test("without --pay nothing is asked of anyone, with a key at hand too", async (t) => {
   const s = setup(t);
   const r = await replay(s, args(s), { preload: [standIn(s, "[]")] });
@@ -502,6 +520,7 @@ test("wrong use is refused before anything is written or asked", async (t) => {
     [args(s, "--head", "no-such"), /--head no-such is not a commit/],
     [args(s, "--head", "--output=x"), /head/],
     [args(s, "--repo", s.dir), /not a git repository/],
+    [args(s, "--base-result", "b.json"), /--base-result goes with --result/],
     [args(s, "--out", inRepo), /inside the repository/],
     [args(s, "--out", full), /new or empty/],
   ]) {
@@ -521,8 +540,8 @@ test("the commands are called with the options review.yml gives them", () => {
   for (const name of ["sort", "prompt", "run"]) {
     const there = new RegExp(`node "\\$CLI" ${name} ((?:.*\\\\\\n)*.*)`).exec(workflow)[1];
     const here = new RegExp(`\\[\\s*"${name}", [^;]*?\\n\\s*\\]`).exec(script)[0];
-    // The workflow puts sort's --result in "${args[@]}".
-    assert.deepEqual(options(here).filter((o) => name !== "sort" || o !== "--result"), options(there), name);
+    // The workflow puts sort's --result and --base-result in "${args[@]}".
+    assert.deepEqual(options(here).filter((o) => name !== "sort" || !["--result", "--base-result"].includes(o)), options(there), name);
   }
   assert.ok(!/"(existing|check|skills-post|skills-scan)", "--|"--post"/.test(script), "nothing that posts or asks GitHub is started");
 });

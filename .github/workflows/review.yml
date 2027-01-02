@@ -21,7 +21,8 @@ name: wolfproof review
 # which runs the project's tests and builds, with no secrets and a read-only token. `review` runs no
 # project code: it reads the pull request as files, and the model may only read, search and comment.
 # `skills`, when the pull request touches agent files, has SkillSpector read them, with the key and a
-# read-only token, and hands its findings to `review` to post.
+# read-only token, and hands its findings to `review` to post. `scan-base`, with `compare-with-base: true`,
+# runs wolfproof on the commit the pull request started from, so the summary can say what it adds.
 
 on:
   workflow_call:
@@ -54,6 +55,10 @@ on:
         description: Globs, one per line or comma-separated, whose findings and changes are left out (generated code, vendored code).
         type: string
         default: ""
+      compare-with-base:
+        description: Scan the commit the pull request started from too, and list the findings the pull request adds apart from those that were already there. Takes about twice the scan's runner minutes.
+        type: boolean
+        default: false
       review-ref:
         description: The wolfproof-review ref whose scripts and prompt run. Empty means the release this workflow file belongs to.
         type: string
@@ -150,6 +155,82 @@ jobs:
           path: ${{ runner.temp }}/wolfproof-review-input
           retention-days: 7
           if-no-files-found: error
+          overwrite: true
+
+  # The same scan of the commit the pull request started from. A job of its own: the scan job runs the
+  # pull request's code, which could write a base result that has everything it adds. Nothing of the pull
+  # request is run here, and there are no secrets.
+  scan-base:
+    name: scan-base
+    if: github.event_name == 'pull_request' && inputs.compare-with-base
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    concurrency:
+      group: wolfproof-review-scan-base-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    # The review job takes the result with this ID and this content.
+    outputs:
+      artifact: ${{ steps.handed.outputs.artifact-id }}
+      sha256: ${{ steps.digest.outputs.sha256 }}
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the pull request's history, to find where it started
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: history
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Find the commit the pull request started from
+        id: base
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          base=$(git -C history merge-base "$BASE_SHA" "$HEAD_SHA")
+          rm -rf history
+          echo "sha=$base" >> "$GITHUB_OUTPUT"
+
+      - name: Check out that commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.base.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install wolfproof's scanners
+        continue-on-error: true
+        uses: tjwitko/wolfproof/.github/actions/control-tooling@v1.26.2
+
+      - name: Run wolfproof
+        id: gate
+        continue-on-error: true
+        uses: tjwitko/wolfproof@v1.26.2
+
+      - name: Note the result's SHA-256
+        id: digest
+        if: ${{ !cancelled() && steps.gate.outputs.result != '' }}
+        env:
+          RESULT: ${{ steps.gate.outputs.result }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/wolfproof-base"
+          f="$RUNNER_TEMP/wolfproof-base/base-result.json"
+          if [ -f "$RESULT" ]; then
+            cp "$RESULT" "$f"
+            echo "sha256=$(sha256sum < "$f" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Hand the result to the review job
+        id: handed
+        if: ${{ !cancelled() && steps.digest.outputs.sha256 != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wolfproof-review-base
+          path: ${{ runner.temp }}/wolfproof-base/base-result.json
+          retention-days: 7
+          if-no-files-found: warn
           overwrite: true
 
   # The agent files the pull request touches (skills, a plugin's own files, CLAUDE.md, .claude/ and
@@ -283,7 +364,7 @@ jobs:
 
   review:
     name: review
-    needs: [scan, skills]
+    needs: [scan, scan-base, skills]
     if: ${{ !cancelled() && github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -372,6 +453,30 @@ jobs:
           fi
           ls -A .wolfproof-review-skills
 
+      # The base's scan, by the same rule as the agent-file result. In a folder of its own: the model reads
+      # the scan's folder, and the comparison is for the summary only.
+      - name: Download the base's scan
+        if: needs.scan-base.outputs.artifact != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.scan-base.outputs.artifact }}
+          path: .wolfproof-review-base
+
+      - name: Keep only the base's result
+        if: inputs.compare-with-base
+        env:
+          SHA256: ${{ needs.scan-base.outputs.sha256 }}
+        run: |
+          mkdir -p .wolfproof-review-base
+          find .wolfproof-review-base -mindepth 1 -maxdepth 1 \( ! -type f -o ! -name base-result.json \) -exec rm -rf {} +
+          f=.wolfproof-review-base/base-result.json
+          if [ -f "$f" ] && [ "$(sha256sum < "$f" | cut -d ' ' -f 1)" != "$SHA256" ]; then
+            echo "::warning::The base's scan is not the one the scan-base job handed over, so it is not used."
+            rm -f "$f"
+          fi
+          ls -A .wolfproof-review-base
+
       # The change itself, from the pull request's commits, in place of the scan's diff.patch and
       # files.txt: the scan job ran the pull request's code, which could have rewritten them to widen
       # the lines the model may comment on and blind the check of where it commented. This history is
@@ -413,6 +518,7 @@ jobs:
       - name: Sort the findings by what the pull request touched
         env:
           IGNORE: ${{ inputs.paths-ignore }}
+          COMPARE: ${{ inputs.compare-with-base }}
         run: |
           mkdir -p "$IN"
           if [ ! -f "$IN/diff.patch" ] || [ ! -f "$IN/meta.json" ]; then
@@ -421,6 +527,10 @@ jobs:
           fi
           args=()
           [ -f "$IN/result.json" ] && args+=(--result "$IN/result.json")
+          if [ "$COMPARE" = true ]; then
+            args+=(--added .wolfproof-review-base/added.json)
+            [ -f .wolfproof-review-base/base-result.json ] && args+=(--base-result .wolfproof-review-base/base-result.json)
+          fi
           node "$CLI" sort "${args[@]}" --diff "$IN/diff.patch" --files "$IN/files.txt" \
             --root "$(jq -r '.root // ""' "$IN/meta.json")" --ignore "$IGNORE" --meta "$IN/meta.json" --out "$IN/sorted.json"
 
@@ -553,6 +663,7 @@ jobs:
             [ -f "$IN/check.json" ] && args+=(--check "$IN/check.json")
           fi
           [ -f "$IN/sorted.json" ] && args+=(--sorted "$IN/sorted.json") || args+=(--sorted /dev/null)
+          [ -f .wolfproof-review-base/added.json ] && args+=(--added .wolfproof-review-base/added.json)
           # The summary is posted whatever the input says; a value the plan step refused reads as warn.
           [ "$ON_UNFINISHED" = fail ] || ON_UNFINISHED=warn
           [ -f "$IN/skills-plan.json" ] && args+=(--skills-plan "$IN/skills-plan.json")
