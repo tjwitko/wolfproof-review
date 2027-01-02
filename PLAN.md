@@ -93,6 +93,7 @@ wolfproof-review/
   .github/workflows/ci.yml                 tests, actionlint, and the rulebook check
   .github/workflows/self-review.yml        this repository's own pull requests, at their own version
   scripts/pin-wolfproof.mjs                the pin step a wolfproof release runs here
+  scripts/replay.mjs                       a given version on an earlier change, posting nothing (replay-guard.mjs: its fetch)
   test/
   README.md
 ```
