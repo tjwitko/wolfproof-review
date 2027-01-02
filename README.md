@@ -391,6 +391,27 @@ node --test 'test/*.test.mjs'
   the copy drifts.
 - This repository reviews its own pull requests with the workflow at the pull request's version.
 
+### Run another version on an earlier change
+
+`scripts/replay.mjs` runs a given version of the reviewer on a change in a local clone, with that version's own
+scripts, and posts nothing: the comments go to a file. It is for comparing versions.
+
+```bash
+node scripts/replay.mjs --reviewer <tag or commit> --repo <clone> --base <commit> --head <commit> --out <new folder>
+```
+
+- **Without `--pay` no model is called.** It writes the diff, the sorted findings, the prompt and the summary.
+- **With `--pay`** it calls the provider with the key in `REVIEW_API_KEY`, `--times` times (1 to 5). The change, and every
+  file the model asks for, go to that provider; it says so first, with the most input tokens the runs can use.
+- **`replay.json`** has the commits, a hash of each input, and for each run the comments, the provider, the model and the
+  tokens as the provider reported them. A count that is not known says so.
+- **It never runs the project's code,** so it makes no scan. Give it wolfproof's `--json` result with `--result`, and
+  the folder that was made in with `--root`.
+- **Not the same as on GitHub:** no agent-file check, no check against GitHub's own diff, and this machine's `grep`.
+  A link in the project that leads out of it is left out.
+- It is for versions of this repository only, from v0.3.0 on. What keeps a run from reaching other addresses covers
+  `fetch`, which is all those versions use.
+
 ## Licence
 
 [GNU Affero General Public License v3.0](LICENSE) © 2026 Tom Witkowski, for everything after v0.2.3. Releases up to and
