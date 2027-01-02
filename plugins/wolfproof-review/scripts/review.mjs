@@ -109,7 +109,7 @@ function sort(o) {
   }
   writeFileSync(o.added, JSON.stringify(compared, null, 2));
   const n = (state) => (compared.entries || []).filter((e) => e.state === state).reduce((k, e) => k + e.count, 0);
-  console.log(compared.status === "compared" ? `compared with the base: ${n("added")} added, ${n("worse")} blocking now, ${n("before")} there before, ${n("unknown")} not compared` : `not compared with the base: ${logSafe(compared.why)}`);
+  console.log(compared.status === "compared" ? `compared with the base: ${n("added")} added, ${n("worse")} blocking now, ${n("lighter")} not blocking any more, ${n("before")} there before, ${n("unknown")} not compared` : `not compared with the base: ${logSafe(compared.why)}`);
 }
 
 function prompt(o) {

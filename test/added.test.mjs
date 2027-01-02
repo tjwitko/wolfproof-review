@@ -132,13 +132,54 @@ test("a finding that blocks now and did not before is listed as that", () => {
     assert.match(r.body, /no finding added by this change, and 1 that blocks now and did not before/);
     assert.match(r.body, new RegExp(`#### Blocks now, did not before this change \\(1\\)\\n\\n- \\*\\*blocking\\*\\*.*${said}`));
   }
-  // The other way round is nothing new.
-  assert.deepEqual(run(scan([sast("app.js", 3, "aa", { known: true })]), scan([sast("app.js", 3, "aa")])).states, ["before"]);
   // One of two identical ones is gone, and the one left was the blocking one.
   assert.deepEqual(run(scan([sast("app.js", 3, "aa")]), scan([sast("app.js", 3, "aa", { reviewed: true }), sast("app.js", 5, "aa#2")])).states, ["before"]);
   // Among identical lines: one more, and one of the two that were set aside blocks.
   const mixed = run(scan([sast("app.js", 1, "aa"), sast("app.js", 2, "aa#2"), sast("app.js", 3, "aa#3", { known: true })]), scan([sast("app.js", 1, "aa", { known: true }), sast("app.js", 2, "aa#2", { known: true })]));
   assert.deepEqual(mixed.compared.entries.map((e) => [e.state, e.count, e.as]), [["added", 1, "blocking"], ["worse", 1, "blocking"]]);
+});
+
+test("a finding that blocked before and does not now is listed by name, whatever set it aside", () => {
+  for (const [now, said] of [[{ blocking: false }, "advisory"], [{ known: true }, "known, set aside"], [{ reviewed: true }, "reviewed, set aside"]]) {
+    const r = run(scan([sast("app.js", 3, "aa", now)]), scan([sast("app.js", 3, "aa")]), diffOf("lib.js", insert(0)));
+    assert.deepEqual([r.states, r.compared.gone], [["lighter"], []]);
+    assert.match(r.body, /\*\*no finding added by this change, and 1 that blocked before and does not now\*\*/);
+    assert.match(r.body, new RegExp(`#### Blocked before this change, does not now \\(1\\)\\n\\n- ${said} · \\*\\*sast\\*\\* — \`app\\.js:3\``));
+    // It is listed once, and not among the old ones, also on a line the change touches.
+    assert.doesNotMatch(r.body, /Already there|advisory note/);
+    assert.doesNotMatch(run(scan([sast("app.js", 3, "aa", now)]), scan([sast("app.js", 3, "aa")]), diffOf("app.js", replace(3))).body, /Already there/);
+    // As it was before: nothing to say.
+    const same = scan([sast("app.js", 3, "aa", now)]);
+    assert.doesNotMatch(run(same, same).body, /does not now/);
+  }
+  // From one way of being set aside to another: it did not block before either.
+  assert.deepEqual(run(scan([sast("app.js", 3, "aa", { known: true })]), scan([sast("app.js", 3, "aa", { blocking: false })])).states, ["before"]);
+});
+
+test("among identical lines, those that no longer block are counted, and one that is gone is not counted twice", () => {
+  const line = (n, more) => sast("app.js", n, n === 1 ? "aa" : `aa#${n}`, more);
+  for (const aside of [{ blocking: false }, { known: true }, { reviewed: true }]) {
+    const three = scan([line(1), line(2), line(3)]);
+    const one = run(scan([line(1), line(2, aside), line(3)]), three);
+    assert.deepEqual([one.states, one.compared.entries[1].places[0].line, one.compared.gone], [["before", "lighter", "before"], 2, []]);
+    assert.deepEqual(run(scan([line(1, aside), line(2, aside), line(3, aside)]), three).states, ["lighter", "lighter", "lighter"]);
+    // One was set aside already: the other is named, whichever comes first.
+    assert.deepEqual(run(scan([line(1, aside), line(2, aside)]), scan([line(1, aside), line(2)])).states, ["before", "lighter"]);
+    assert.deepEqual(run(scan([line(1, aside), line(2, aside)]), scan([line(1), line(2, aside)])).states, ["lighter", "before"]);
+    // One of two is gone, which can be the one that blocked; with both blocking before, the one left is set aside.
+    const left = run(scan([line(1, aside)]), scan([line(1, aside), line(2)]));
+    assert.deepEqual([left.states, left.compared.gone], [["before"], [{ check: "sast", count: 1 }]]);
+    const both = run(scan([line(1, aside)]), scan([line(1), line(2)]));
+    assert.deepEqual([both.states, both.compared.gone], [["lighter"], [{ check: "sast", count: 1 }]]);
+    // One more, and the diff tells which: the two that were there are set aside.
+    const told = run(scan([line(1, aside), line(2), line(3, aside)]), scan([line(1), line(2)]), diffOf("app.js", insert(1)));
+    assert.deepEqual(told.states, ["lighter", "added", "lighter"]);
+    // One more, and it does not: every place is named, with how many of them.
+    const untold = run(scan([line(1, aside), line(2), line(3, aside)]), scan([line(1), line(2)]));
+    const as = aside.known ? "known" : aside.reviewed ? "reviewed" : "advisory";
+    assert.deepEqual(untold.compared.entries.map((e) => [e.state, e.count, e.as, e.places.length]), [["added", 1, as, 3], ["lighter", 1, as, 3], ["before", 1, "blocking", 3]]);
+    assert.match(untold.body, /and 1 that blocked before and does not now/);
+  }
 });
 
 test("one the change adds and sets aside itself is listed, and says so", () => {
@@ -299,7 +340,7 @@ test("the commands: sort writes the comparison beside a sorted.json that stays t
     const cli = (...args) => execFileSync(process.execPath, [CLI, ...args], { encoding: "utf8", env: { PATH: process.env.PATH } });
     const sort = (out, ...more) => cli("sort", "--result", f("result.json"), "--diff", f("diff.patch"), "--files", f("files.txt"), "--out", f(out), ...more);
     sort("plain.json");
-    assert.match(sort("sorted.json", "--added", f("added.json"), "--base-result", f("base.json")), /compared with the base: 1 added, 0 blocking now, 0 there before, 0 not compared/);
+    assert.match(sort("sorted.json", "--added", f("added.json"), "--base-result", f("base.json")), /compared with the base: 1 added, 0 blocking now, 0 not blocking any more, 0 there before, 0 not compared/);
     assert.equal(readFileSync(f("sorted.json"), "utf8"), readFileSync(f("plain.json"), "utf8"));
     assert.match(cli("summary", "--sorted", f("sorted.json"), "--added", f("added.json"), "--status", "no-key"), /#### Added by this change \(1\)/);
     assert.match(cli("summary", "--sorted", f("sorted.json"), "--status", "no-key"), /#### On this change \(1\)/);

@@ -435,7 +435,7 @@ function comparedParts(compared) {
   const old = of("before").filter((e) => !SET_ASIDE.has(e.as));
   // One that is listed with the added ones, among identical lines, is not listed a second time.
   const onLine = old.filter((e) => e.places.length === 1 && e.places[0].touched);
-  return { added: of("added"), worse: of("worse"), onLine, elsewhere: old.filter((e) => !onLine.includes(e)) };
+  return { added: of("added"), worse: of("worse"), lighter: of("lighter"), onLine, elsewhere: old.filter((e) => !onLine.includes(e)) };
 }
 const total = (entries) => entries.reduce((n, e) => n + e.count, 0);
 const blockingOf = (entries) => entries.filter((e) => e.as === "blocking");
@@ -499,10 +499,10 @@ export function renderSummary(sorted, { review = { status: "not-run" }, skills =
     const s = sorted.scan;
     const incomplete = s.outcome === "incomplete" ? ", and the scan did not finish every check" : "";
     if (cmp) {
-      const { added, worse } = cmp;
+      const { added, worse, lighter } = cmp;
       out.push(
         `wolfproof ${m.wolfproof || ""} scanned${head} and the commit it started from: **${added.length ? `${total(added)} finding(s) added by this change, ${total(blockingOf(added))} blocking` : "no finding added by this change"}` +
-          `${worse.length ? `, and ${total(worse)} that blocks now and did not before` : ""}${placed.change.length ? `, and ${placed.change.length} on this change that could not be compared, ${blockingIn(placed.change)} blocking` : ""}` +
+          `${worse.length ? `, and ${total(worse)} that blocks now and did not before` : ""}${lighter.length ? `, and ${total(lighter)} that blocked before and does not now` : ""}${placed.change.length ? `, and ${placed.change.length} on this change that could not be compared, ${blockingIn(placed.change)} blocking` : ""}` +
           `${unplaced.length ? `, and ${unplaced.length} blocking that may be from it` : ""}**${incomplete}. This review is comment-only: no finding fails the build.`
       );
     } else out.push(
@@ -535,6 +535,8 @@ export function renderSummary(sorted, { review = { status: "not-run" }, skills =
 
   if (cmp?.added.length) out.push("", `#### Added by this change (${total(cmp.added)})`, "", ...comparedLines(cmp.added));
   if (cmp?.worse.length) out.push("", `#### Blocks now, did not before this change (${total(cmp.worse)})`, "", ...comparedLines(cmp.worse));
+  // A review, a snapshot or an exemption in the change can do this, so it is named, and not only counted.
+  if (cmp?.lighter.length) out.push("", `#### Blocked before this change, does not now (${total(cmp.lighter)})`, "", ...comparedLines(cmp.lighter));
   if (placed.change.length) out.push("", `#### On this change${cmp ? ", not compared" : ""} (${placed.change.length})`, "", ...lines(placed.change));
   if (unplaced.length) fold(`May be from this change: ${unplaced.length} blocking finding(s) the scanner gives no line for`, unplaced);
 

@@ -230,7 +230,8 @@ const unusable = (result, which) => {
  *   head, base: wolfproof's results; sorted: sortFindings' output for the head
  * @returns {{status: "compared"|"not-compared", why?: string, entries?: object[], gone?: object[], notCompared?: object[], rest?: object[]}}
  *   entries: one per finding of the head with an ID. `state` is added, worse (blocks now, did not at the
- *   base), before or unknown. `places` has every place it can be at, and `count` how many of them it stands for.
+ *   base), lighter (blocked at the base, does not now), before or unknown. `places` has every place it can
+ *   be at, and `count` how many of them it stands for.
  */
 export function compare({ head, base, diff, sorted, ignore = [] }) {
   const reason = unusable(head, "this change") || unusable(base, "the base");
@@ -277,6 +278,7 @@ export function compare({ head, base, diff, sorted, ignore = [] }) {
       const worse = Math.max(0, rise - more);
       unclear.push({ of: h, state: "added", count: more, as: rise > 0 ? "blocking" : stateOf(h.find((r) => !counts(r)) || h[0]) });
       if (worse) unclear.push({ of: h, state: "worse", count: worse, as: "blocking" });
+      if (rise < 0) unclear.push({ of: h, state: "lighter", count: -rise, as: stateOf(h.find((r) => !counts(r))) });
       const old = h.filter(counts).length - Math.min(more, Math.max(0, rise)) - worse;
       if (old > 0) unclear.push({ of: h, state: "before", count: old, as: "blocking" });
       continue;
@@ -286,9 +288,16 @@ export function compare({ head, base, diff, sorted, ignore = [] }) {
     for (const r of added) r.state = "added";
     for (const r of kept) r.state = "before";
     const risen = kept.filter(counts).length - b.filter(counts).length;
+    const pairs = kept.map((r, i) => [r, b[i]]);
     if (risen > 0) {
-      const up = kept.map((r, i) => [r, b[i]]).filter(([r, was]) => counts(r) && was && !counts(was));
+      const up = pairs.filter(([r, was]) => counts(r) && was && !counts(was));
       for (const [r, was] of up.slice(0, risen)) (r.state = "worse"), (r.was = stateOf(was));
+    }
+    // One that is gone is counted as that, and can be the one that blocked.
+    const fallen = -risen - Math.max(0, -more);
+    if (fallen > 0) {
+      const down = pairs.filter(([r]) => !counts(r)).sort(([, x], [, y]) => counts(y) - counts(x));
+      for (const [r] of down.slice(0, fallen)) r.state = "lighter";
     }
   }
 

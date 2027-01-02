@@ -98,6 +98,8 @@ the summary compares the two by the ID wolfproof gives each finding:
 - **Added by this change:** not there at the start, wherever it is. One away from the changed lines says so, and one
   that may only have moved with its code names the file it left.
 - **Blocks now, did not before this change:** an advisory, or one that a review or a snapshot had set aside.
+- **Blocked before this change, does not now:** still there, and a review or a snapshot has set it aside, or it is only
+  an advisory now.
 - **Already there before this change, on lines it touches:** by name. Those elsewhere are only counted.
 - **No longer reported:** a count. A fix does that, and so does an exemption.
 
@@ -395,6 +397,9 @@ Everything is pinned: wolfproof by release tag, SkillSpector and every action by
   checks have none, and are sorted by lines as without it. A finding on a line that was rewritten or re-indented can
   show as added, with the old one counted as no longer reported. Of identical lines in one file, all are named when the
   diff does not tell which is new.
+- **A check is compared whole or not at all.** wolfproof says for each check how many things it could not do, not which.
+  So one file a check could not finish at the start leaves all of that check's findings where their lines put them, and
+  the summary says so.
 - **No finding fails the build.** An opt-in to fail only on new blocking findings will follow
   wolfproof's support for snapshotting existing findings. See [PLAN.md](PLAN.md). The one thing that
   can fail the check today is a review that did not finish, and only with `on-unfinished: fail`.
