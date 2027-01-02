@@ -408,7 +408,8 @@ node scripts/replay.mjs --reviewer <tag or commit> --repo <clone> --base <commit
 - **It never runs the project's code,** so it makes no scan. Give it wolfproof's `--json` result with `--result`, and
   the folder that was made in with `--root`.
 - **Not the same as on GitHub:** no agent-file check, no check against GitHub's own diff, and this machine's `grep`.
-  A link in the project that leads out of it is left out.
+  A link in the project that leads out of it is left out. On a disk that ignores letter case, a project with two
+  files whose names differ only in case cannot be replayed: it stops with exit 1 and names the file.
 - It is for versions of this repository only, from v0.3.0 on. What keeps a run from reaching other addresses covers
   `fetch`, which is all those versions use.
 

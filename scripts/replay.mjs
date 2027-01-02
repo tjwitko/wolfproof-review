@@ -124,41 +124,49 @@ function outFolder(out) {
 // ---- Reading the two clones ---------------------------------------------------------------------
 
 /**
- * git on one clone, which it leaves as it is: an index of its own, no hooks, no fetching of what is missing,
- * and no settings but the clone's.
+ * Two ways to run git for one clone. `inClone` only looks up commits there. `clean` does all that reads files: it runs
+ * in an empty repository of its own at `bare`, which borrows the clone's objects, with `tree` as its work tree. So
+ * nothing in the clone's .git folder (a filter, a textconv, the form of a diff) has a say in what the reviewer is
+ * given, as on GitHub: a clone that decrypts files on checkout gives them here as they are committed.
  */
-function gitOn(dir, index, tree) {
+function gitOn(dir, bare, tree) {
   const env = {
     PATH: process.env.PATH,
-    GIT_INDEX_FILE: index,
     GIT_CONFIG_GLOBAL: os.devNull,
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_NO_LAZY_FETCH: "1",
-    GIT_LFS_SKIP_SMUDGE: "1",
+    GIT_NO_REPLACE_OBJECTS: "1",
     GIT_TERMINAL_PROMPT: "0",
   };
-  const call = (args, cwd) => execFileSync("git", args, { cwd, env, encoding: "utf8", maxBuffer: 256 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
-  let gitDir;
+  const call = (args, cwd, more) => execFileSync("git", args, { cwd, env: { ...env, ...more }, encoding: "utf8", maxBuffer: 256 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
+  const inClone = (args) => call(args, dir);
+  let objects;
+  let format;
   try {
-    gitDir = call(["rev-parse", "--absolute-git-dir"], dir).trim();
+    objects = inClone(["rev-parse", "--path-format=absolute", "--git-path", "objects"]).replace(/\n$/, "");
+    format = inClone(["rev-parse", "--show-object-format"]).trim();
   } catch {
     throw new Usage(`${dir} is not a git repository`);
   }
-  return (args) => call([`--git-dir=${gitDir}`, `--work-tree=${tree}`, "-c", `core.hooksPath=${os.devNull}`, "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false", ...args], tree);
+  call(["init", "--quiet", "--bare", "--template=", `--object-format=${format}`, bare], tree);
+  // In quotes, because a colon would otherwise end the path.
+  const borrow = { GIT_ALTERNATE_OBJECT_DIRECTORIES: `"${objects.replace(/["\\]/g, "\\$&")}"` };
+  const clean = (args) => call([`--git-dir=${bare}`, `--work-tree=${tree}`, ...args], tree, borrow);
+  return { inClone, clean };
 }
 
-function commit(git, name, what) {
+function commit({ inClone }, name, what) {
   try {
-    return git(["rev-parse", "--verify", "--quiet", "--end-of-options", `${name}^{commit}`]).trim();
+    return inClone(["rev-parse", "--verify", "--quiet", "--end-of-options", `${name}^{commit}`]).trim();
   } catch {
     throw new Usage(`${what} ${name} is not a commit in that clone`);
   }
 }
 
-/** A commit's files, as the checkout in the workflow has them, in the work tree `git` was given. */
-function writeFiles(git, sha) {
-  git(["read-tree", sha]);
-  git(["checkout-index", "--all"]);
+/** A commit's files, as the checkout in the workflow has them, in the work tree. */
+function writeFiles({ clean }, sha) {
+  clean(["read-tree", sha]);
+  clean(["checkout-index", "--all"]);
 }
 
 /**
@@ -218,7 +226,8 @@ function counts(usage, prefix = "", out = {}) {
 /**
  * What the guard's lines say was used. A count is the sum of what the provider reported, and "not known" when it
  * reported none: never a zero nobody reported. `complete` is false when a request has no token counts, because
- * it was cut off or failed, so the sums can be too low.
+ * it was cut off or failed, so the sums can be too low. An error answer has none either, so a run with one retry
+ * after a 429 is not complete by this, though the provider may have charged nothing for it.
  */
 export function used(lines, provider) {
   const sent = lines.filter((l) => l.sent).length;
@@ -301,14 +310,14 @@ export async function main(argv, { env = process.env, preload = [], limitMs = LI
     work = realpathSync(mkdtempSync(path.join(os.tmpdir(), "wolfproof-replay-")));
     const at = (...p) => path.join(work, ...p);
     for (const d of [".wolfproof-review", "pr-head", IN]) mkdirSync(at(d));
-    const reviewerGit = gitOn(HERE, at("reviewer.index"), at(".wolfproof-review"));
-    const git = gitOn(path.resolve(o.repo), at("target.index"), at("pr-head"));
+    const reviewerGit = gitOn(HERE, at("reviewer.git"), at(".wolfproof-review"));
+    const git = gitOn(path.resolve(o.repo), at("target.git"), at("pr-head"));
     const reviewer = commit(reviewerGit, o.reviewer, "--reviewer");
     const head = commit(git, o.head, "--head");
     const base = commit(git, o.base, "--base");
     let mergeBase;
     try {
-      mergeBase = git(["merge-base", base, head]).trim();
+      mergeBase = git.inClone(["merge-base", base, head]).trim();
     } catch {
       throw new Usage("--base and --head have no commit in common in that clone");
     }
@@ -318,9 +327,9 @@ export async function main(argv, { env = process.env, preload = [], limitMs = LI
 
     // The change, with the workflow's own command, and the head's files without what the workflow removes.
     writeFiles(git, head);
-    const noattr = git(["hash-object", "-t", "tree", os.devNull]).trim();
-    writeFileSync(at(IN, "diff.patch"), git([`--attr-source=${noattr}`, "-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff", "-U0", "-M", mergeBase, head]));
-    writeFileSync(at(IN, "files.txt"), git(["ls-files", "-z"]));
+    const noattr = git.clean(["hash-object", "-t", "tree", os.devNull]).trim();
+    writeFileSync(at(IN, "diff.patch"), git.clean([`--attr-source=${noattr}`, "-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff", "-U0", "-M", mergeBase, head]));
+    writeFileSync(at(IN, "files.txt"), git.clean(["ls-files", "-z"]));
     for (const f of [".git", ".claude", ".claude.json", ".mcp.json"]) rmSync(at("pr-head", f), { recursive: true, force: true });
     const linksLeftOut = dropLinksOut(at("pr-head"));
     if (result) writeFileSync(at(IN, "result.json"), readFileSync(o.result));

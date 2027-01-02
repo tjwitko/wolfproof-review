@@ -292,6 +292,62 @@ test("the project's clone is as it was, and nothing is left in the temporary fol
   assert.deepEqual(leftovers(), folders);
 });
 
+// What a clone's own .git folder can say: a command for a file's content on its way to disk, one for its text in a
+// diff, the form of a diff, and another commit in place of one. On GitHub there is none of it.
+for (const [name, set] of [
+  ["a filter", (s, command) => s.git("config", "filter.mine.smudge", command)],
+  ["a textconv", (s, command) => s.git("config", "diff.mine.textconv", command)],
+  ["diff.noprefix", (s) => s.git("config", "diff.noprefix", "true")],
+  ["a replacement of the head commit", (s) => s.git("replace", s.head, s.git("commit-tree", "-m", "other", `${s.base}^{tree}`))],
+]) {
+  test(`${name} set in the project's clone changes nothing in the input`, async (t) => {
+    const s = setup(t, (repo) => {
+      writeFileSync(path.join(repo, ".gitattributes"), "crlf.txt text eol=crlf\n");
+      writeFileSync(path.join(repo, "crlf.txt"), "a line\r\n");
+    });
+    const input = () => ["diff.patch", "files.txt", "sorted.json"].map((f) => readFileSync(path.join(s.out, "input", f), "utf8"));
+    assert.equal((await replay(s, args(s))).code, 0);
+    const plain = input();
+    assert.match(plain[0], /^\+\+\+ b\/app\.js$/m);
+    rmSync(s.out, { recursive: true });
+
+    const ran = path.join(s.dir, "ran");
+    set(s, `sh -c 'touch "${ran}"; echo changed'`);
+    mkdirSync(path.join(s.repo, ".git", "info"), { recursive: true });
+    writeFileSync(path.join(s.repo, ".git", "info", "attributes"), "app.js diff=mine filter=mine\n");
+    const seen = path.join(s.dir, "seen.json");
+    const look = `[async () => {
+      const { readFileSync, writeFileSync } = await import("node:fs");
+      writeFileSync(${JSON.stringify(seen)}, JSON.stringify(["app.js", "crlf.txt"].map((f) => readFileSync("pr-head/" + f, "utf8"))));
+      return answer([text]);
+    }]`;
+    const r = await replay(s, args(s, "--pay"), { preload: [standIn(s, look)] });
+    assert.equal(r.code, 0, r.text);
+    assert.ok(!existsSync(ran), "no command set in the clone runs");
+    assert.deepEqual(input(), plain);
+    // The project's own .gitattributes holds, as in a checkout on GitHub.
+    assert.deepEqual(JSON.parse(readFileSync(seen, "utf8")), ["one();\ntwo();\n", "a line\r\n"]);
+  });
+}
+
+test("a linked worktree, a shallow clone, a bare one and one that borrows its objects give the same input", async (t) => {
+  const s = setup(t);
+  const git = (...a) => execFileSync("git", a, { cwd: s.dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  s.git("worktree", "add", "-q", "--detach", path.join(s.dir, "linked"), s.base);
+  git("clone", "-q", "--depth", "2", pathToFileURL(s.repo).href, "shallow");
+  git("clone", "-q", "--bare", s.repo, "bare.git");
+  git("clone", "-q", "--shared", s.repo, "borrows");
+  git("clone", "-q", "--shared", "borrows", "borrows: twice");
+  let first = null;
+  for (const name of ["project", "linked", "shallow", "bare.git", "borrows", "borrows: twice"]) {
+    const out = path.join(s.dir, `out-${name.replace(/\W/g, "")}`);
+    const r = await replay({ ...s, out }, args({ ...s, out, repo: path.join(s.dir, name) }));
+    assert.equal(r.code, 0, `${name}: ${r.text}`);
+    first ??= r.record.sha256;
+    assert.deepEqual(r.record.sha256, first, name);
+  }
+});
+
 test("a scan, earlier comments and globs to leave out reach the version's own commands", async (t) => {
   const s = setup(t);
   const result = path.join(s.dir, "result.json");
