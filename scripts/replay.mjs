@@ -90,9 +90,8 @@ function readOptions(argv, env) {
     // The reviewer puts its own path behind the address, so neither of these could work.
     if (/[?#]/.test(o["base-url"])) throw new Usage("--base-url is an address without a query (?) or a fragment (#)");
     providerOrigin = u.origin;
-    // A gateway may take a token in the path, and repeat the path in an error. The model's or the provider's name
-    // in the path is no token, and an error about it stays readable.
-    unsaid = u.pathname.split("/").filter((part) => part.length >= 8).flatMap((part) => [part, decoded(part)]).filter((part) => part !== o.model && part !== o.provider);
+    // A gateway may take a token in the path, and repeat the path in an error.
+    unsaid = u.pathname.split("/").filter((part) => part.length >= PIECE).flatMap((part) => [part, decoded(part)]);
   }
   const maxComments = whole(o, "max-comments", 50);
   const maxInputTokens = whole(o, "max-input-tokens", 9999999999);
@@ -108,6 +107,52 @@ function decoded(part) {
   } catch {
     return part;
   }
+}
+
+const PIECE = 8;
+/**
+ * What takes the key and the parts of a provider's path out of a text, as [key] and [path]. All places are found in
+ * the text as it came, and places that overlap go as one, so nothing of a part stays because another part is its
+ * beginning. A run of 8 or more characters of a part counts too, since the reviewer cuts a long error. What stands
+ * inside one of `names` stays: an error about the model is readable.
+ */
+export function hider(key, parts, names) {
+  const places = (text, words) =>
+    words.filter(Boolean).flatMap((word) => {
+      const found = [];
+      for (let at = text.indexOf(word); at >= 0; at = text.indexOf(word, at + 1)) found.push({ from: at, to: at + word.length });
+      return found;
+    });
+  const pieces = (text) => {
+    const found = [];
+    for (let from = 0; from + PIECE <= text.length; from++) {
+      let to = from + PIECE;
+      const holding = parts.filter((part) => part.includes(text.slice(from, to)));
+      if (!holding.length) continue;
+      while (to < text.length && holding.some((part) => part.includes(text.slice(from, to + 1)))) to++;
+      found.push({ from, to });
+    }
+    return found;
+  };
+  return (text) => {
+    const named = places(text, names);
+    const hidden = [
+      ...places(text, [key]).map((p) => ({ ...p, as: "[key]" })),
+      ...pieces(text).filter((p) => !named.some((n) => n.from <= p.from && p.to <= n.to)).map((p) => ({ ...p, as: "[path]" })),
+    ].sort((a, b) => a.from - b.from);
+    let out = "";
+    let done = 0;
+    for (let i = 0; i < hidden.length; ) {
+      let { from, to, as } = hidden[i++];
+      for (; i < hidden.length && hidden[i].from < to; i++) {
+        to = Math.max(to, hidden[i].to);
+        if (hidden[i].as === "[key]") as = "[key]";
+      }
+      out += text.slice(done, from) + as;
+      done = to;
+    }
+    return out + text.slice(done);
+  };
 }
 
 function json(file, what, ok) {
@@ -440,7 +485,7 @@ export async function main(argv, { env = process.env, preload = [], limitMs = LI
     // Said for every project: whether a remote is private cannot be told from a clone.
     log(`The change, and every file of ${path.resolve(o.repo)} the model asks for, go to ${o.provider} at ${o.providerOrigin}.`);
     log(`${o.times} run(s), each with at most ${o.maxInputTokens} input tokens, so ${o.times * o.maxInputTokens} at most.`);
-    const hide = (text) => o.unsaid.reduce((t, part) => t.split(part).join("[path]"), text.split(env.REVIEW_API_KEY).join("[key]"));
+    const hide = hider(env.REVIEW_API_KEY, o.unsaid, [o.model, o.provider]);
     for (let n = 1; n <= o.times; n++) {
       if (signal) throw new Stopped();
       const dir = path.join(out, `run-${n}`);

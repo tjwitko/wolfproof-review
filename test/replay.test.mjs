@@ -11,7 +11,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { main, used } from "../scripts/replay.mjs";
+import { hider, main, used } from "../scripts/replay.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SCRIPT = path.join(ROOT, "scripts", "replay.mjs");
@@ -153,11 +153,51 @@ for (const where of ["deployments/stand-in-1", "anthropic", "provider", "rejecte
   });
 }
 
-test("an error about the model stays readable when the model is in the path of --base-url", async (t) => {
+// The path of --base-url, the model, what the gateway's error says, and what is kept of it.
+const IN_AN_ERROR = [
+  ["abcdefgh/abcdefgh-marker9", "some-model-1", "no /abcdefgh/abcdefgh-marker9", "no /[path]/[path]"],
+  ["abcdefgh-marker9/abcdefgh", "some-model-1", "no /abcdefgh-marker9/abcdefgh", "no /[path]/[path]"],
+  ["some-mod/some-model-1", "some-model-1", "no some-model-1 at /some-mod/some-model-1", "no some-model-1 at /[path]/some-model-1"],
+  ["some-model-1/some-mod", "some-model-1", "no some-model-1 at /some-model-1/some-mod", "no some-model-1 at /some-model-1/[path]"],
+  ["v1/some-model-1", "some-model-1-20261001", "no some-model-1-20261001 at /v1/some-model-1", "no some-model-1-20261001 at /v1/[path]"],
+  ["team/some-mod-marker9", "team/some-mod", "no team/some-mod at /team/some-mod-marker9", "no team/some-mod at /team/[path]"],
+  ["a+b(c$&.*d", "some-model-1", "no /a+b(c$&.*d or /aab(c$&xxd", "no /[path] or /aab(c$&xxd"],
+];
+for (const [where, model, said, kept] of IN_AN_ERROR) {
+  test(`what a gateway's error says of ${where} with the model ${model}`, async (t) => {
+    const s = setup(t);
+    const no = `[async () => new Response(JSON.stringify({ error: { message: ${JSON.stringify(`it said: ${said}.`)} } }), { status: 404 })]`;
+    const r = await replay(s, args(s, "--pay", "--model", model, "--base-url", `https://gateway.example/${where}`), { preload: [standIn(s, no)] });
+    const file = (name) => readFileSync(path.join(s.out, "run-1", name), "utf8");
+    for (const text of [r.record.runs[0].why, JSON.parse(file("run.json")).error, file("log.txt"), r.text]) assert.ok(text.includes(`it said: ${kept}.`), text);
+    // The summary may put a \\ before a sign of Markdown's.
+    assert.ok(file("summary.md").replaceAll("\\", "").includes(`it said: ${kept}.`), file("summary.md"));
+  });
+}
+
+test("an error the reviewer cuts in the middle of a part keeps no piece of 8 characters of it", async (t) => {
   const s = setup(t);
-  const no = `[async () => new Response(JSON.stringify({ error: { message: "no model some-model-1 at /${MARKER}/some-model-1" } }), { status: 404 })]`;
-  const r = await replay(s, args(s, "--pay", "--model", "some-model-1", "--base-url", `https://gateway.example/${MARKER}/some-model-1`), { preload: [standIn(s, no)] });
-  assert.match(r.record.runs[0].why, /404: no model some-model-1 at \/\[path\]\/some-model-1/);
+  const no = `[async () => new Response(JSON.stringify({ error: { message: ${JSON.stringify(`${"x ".repeat(230)}at /abcdefgh-marker9`)} } }), { status: 404 })]`;
+  const r = await replay(s, args(s, "--pay", "--base-url", "https://gateway.example/abcdefgh-marker9"), { preload: [standIn(s, no)] });
+  assert.match(r.record.runs[0].why, /x at \/\[path\]$/);
+  for (const f of filesUnder(path.join(s.out, "run-1"))) assert.ok(!readFileSync(f, "utf8").includes("abcdefgh"), f);
+  assert.ok(!r.text.includes("abcdefgh"), r.text);
+});
+
+test("the key and the parts of a path are hidden wherever they meet", () => {
+  for (const [key, parts, names, text, kept] of [
+    ["the-key-1", ["the-key-1"], [], "a the-key-1 b", "a [key] b"],
+    ["the-key-1", ["part-the-key-1-end"], [], "a part-the-key-1-end b", "a [key] b"],
+    ["the-key-1", ["the-key-"], [], "a the-key-1 the-key-2", "a [key] [path]2"],
+    ["the-key-1", [], ["model-the-key-1"], "a model-the-key-1", "a model-[key]"],
+    ["the-key-1", ["abcdefgh", "efghijkl"], [], "a abcdefghijkl b", "a [path] b"],
+    ["the-key-1", ["abababab"], [], "ababababab", "[path]"],
+    ["the-key-1", ["abcdefgh"], ["", undefined, "x-abc"], "x-abcdefgh x-abc", "x-[path] x-abc"],
+    ["the-key-1", ["abcdefghijkl"], [], "a abcdefghi", "a [path]"],
+    ["the-key-1", ["abcdefghijkl"], [], "a abcdefg", "a abcdefg"],
+    ["the-key-1", ["abcdefgh"], [], "", ""],
+  ])
+    assert.equal(hider(key, parts, names)(text), kept);
 });
 
 test("without --pay nothing is asked of anyone, with a key at hand too", async (t) => {
