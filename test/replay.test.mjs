@@ -107,7 +107,8 @@ test("the run's environment has no login of the caller's, and the key is in no f
   const r = await replay(s, args(s, "--pay"), { env, preload: [standIn(s, ONE_COMMENT)] });
   assert.equal(r.code, 0, r.text);
   const seen = asked(s)[0].env;
-  const own = Object.keys(seen).filter((k) => !/^(__CF|PATH$|REPLAY_)/.test(k)).sort();
+  // macOS adds __CF…, and Node hands NODE_V8_COVERAGE to every child while coverage is measured.
+  const own = Object.keys(seen).filter((k) => !/^(__CF|PATH$|REPLAY_|NODE_V8_COVERAGE$)/.test(k)).sort();
   assert.deepEqual(own, ["GITHUB_API_URL", "GITHUB_REPOSITORY", "GITHUB_TOKEN", "PR_NUMBER", "REVIEW_API_KEY"]);
   assert.deepEqual([seen.GITHUB_TOKEN, seen.GITHUB_REPOSITORY, seen.PR_NUMBER], ["none", "replay/replay", "0"]);
   assert.match(seen.GITHUB_API_URL, /^http:\/\/127\.0\.0\.1:\d+$/);
